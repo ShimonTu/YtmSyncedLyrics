@@ -1,7 +1,9 @@
 name: Release
+
 on:
   release:
     types: [published]
+
 jobs:
   publish:
     uses: Macro-Deck-App/GitHub-Actions/.github/workflows/publish-plugin.yml@v1
@@ -12,3 +14,5 @@ jobs:
       version: ${{ github.event.release.tag_name }}
       source: src/YtmSyncedLyrics
       changelog: ${{ github.event.release.body }}
+      upload-artifact: true
+      artifact-retention-days: 7

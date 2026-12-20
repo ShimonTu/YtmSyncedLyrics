@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -21,20 +21,31 @@ namespace YtmSyncedLyrics.Widgets;
 public sealed class LyricsWidgetConfig
 {
     public double OffsetSeconds { get; set; }
+    public double Port { get; set; } = PluginSettingsHelper.DefaultPort;
+    public double FontSize { get; set; } = PluginSettingsHelper.DefaultFontSize;
+    public double SecondaryFontSize { get; set; } = PluginSettingsHelper.DefaultSecondaryFontSize;
+    public string ActiveColor { get; set; } = PluginSettingsHelper.DefaultActiveColor;
+    public string InactiveColor { get; set; } = PluginSettingsHelper.DefaultInactiveColor;
 }
 
 public static class LyricsWidgetInfo
 {
     public const string WidgetTypeId = "ytm-synced-lyrics-tile";
 
-    private const string DefaultDataJson = """{"offsetSeconds":0}""";
+    private const string DefaultDataJson =
+        """{"offsetSeconds":0,"port":9863,"fontSize":13,"secondaryFontSize":8,"activeColor":"#FF4E45","inactiveColor":"#71717A"}""";
 
     private const string SchemaJson =
         """
         {
           "type": "object",
           "properties": {
-            "offsetSeconds": { "type": "number" }
+            "offsetSeconds": { "type": "number" },
+            "port": { "type": "number", "minimum": 1, "maximum": 65535 },
+            "fontSize": { "type": "number", "minimum": 6, "maximum": 30 },
+            "secondaryFontSize": { "type": "number", "minimum": 4, "maximum": 24 },
+            "activeColor": { "type": "string" },
+            "inactiveColor": { "type": "string" }
           }
         }
         """;
@@ -47,7 +58,7 @@ public static class LyricsWidgetInfo
     public static WidgetTypeDescriptor Descriptor { get; } = new(
         Id: WidgetTypeId,
         Name: LocalizedText.FromLiteral("YTM Synced Lyrics"),
-        Description: LocalizedText.FromLiteral("Connects directly to YouTube Music Desktop App (port 9863) and shows synced lyrics from LRCLIB."),
+        Description: LocalizedText.FromLiteral("Connects directly to YouTube Music Desktop App (configurable port, default 9863) and shows synced lyrics from LRCLIB."),
         DefaultData: DefaultDataJson,
         DataSchema: SchemaJson,
         HasConfiguration: true,
@@ -146,7 +157,13 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
     private readonly Action<LyricsTileSession>? _onDisposed;
     private bool _disposed;
 
+    public bool IsSample { get; }
     public double OffsetSeconds { get; }
+    public int Port { get; }
+    public double FontSize { get; }
+    public double SecondaryFontSize { get; }
+    public string ActiveColor { get; }
+    public string InactiveColor { get; }
 
     public event EventHandler? Changed;
     public event EventHandler<UiSessionFaultedEventArgs>? Faulted;
@@ -158,11 +175,16 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
     {
         _onDisposed = onDisposed;
 
-        bool isSample = UiWidgetSurface.IsSampleRequested(surface);
+        IsSample = UiWidgetSurface.IsSampleRequested(surface);
         var config = LyricsWidgetInfo.ParseConfig(surface);
         OffsetSeconds = config.OffsetSeconds;
+        Port = PluginSettingsHelper.NormalizePort(config.Port);
+        FontSize = PluginSettingsHelper.NormalizeFontSize(config.FontSize);
+        SecondaryFontSize = PluginSettingsHelper.NormalizeSecondaryFontSize(config.SecondaryFontSize);
+        ActiveColor = PluginSettingsHelper.NormalizeHexColor(config.ActiveColor, PluginSettingsHelper.DefaultActiveColor);
+        InactiveColor = PluginSettingsHelper.NormalizeHexColor(config.InactiveColor, PluginSettingsHelper.DefaultInactiveColor);
 
-        if (isSample)
+        if (IsSample)
         {
             _prev.Value = "Previous lyric line";
             _curr.Value = "Current synced lyric";
@@ -174,6 +196,9 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
             _curr.Value = string.IsNullOrWhiteSpace(initialWindow.Current) ? "♪" : initialWindow.Current;
             _next.Value = initialWindow.Next;
         }
+
+        var sideSize = UiSize.FromBasis(PluginSettingsHelper.ToBasis(SecondaryFontSize));
+        var activeSize = UiSize.FromBasis(PluginSettingsHelper.ToBasis(FontSize));
 
         var root = new UiStack
         {
@@ -189,8 +214,8 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
                 {
                     Key = "prev",
                     Text = UiText.From(() => _prev.Value),
-                    Size = UiSize.FromBasis(0.08),
-                    Role = UiComponentTextRoles.Muted,
+                    Size = sideSize,
+                    Color = InactiveColor,
                     Align = UiComponentAlignments.Center,
                     MaxLines = 1,
                     Wrap = false
@@ -199,9 +224,9 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
                 {
                     Key = "curr",
                     Text = UiText.From(() => _curr.Value),
-                    Size = UiSize.FromBasis(0.13),
+                    Size = activeSize,
                     Weight = UiComponentTextWeights.Bold,
-                    Color = "#FF4E45",
+                    Color = ActiveColor,
                     Align = UiComponentAlignments.Center,
                     MaxLines = 2,
                     Wrap = true
@@ -210,8 +235,8 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
                 {
                     Key = "next",
                     Text = UiText.From(() => _next.Value),
-                    Size = UiSize.FromBasis(0.08),
-                    Role = UiComponentTextRoles.Muted,
+                    Size = sideSize,
+                    Color = InactiveColor,
                     Align = UiComponentAlignments.Center,
                     MaxLines = 1,
                     Wrap = false
@@ -228,7 +253,7 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
     {
         lock (_sync)
         {
-            if (_disposed) return;
+            if (_disposed || IsSample) return;
 
             using (_view.Batch())
             {
@@ -312,6 +337,11 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
     {
         var config = LyricsWidgetInfo.ParseConfig(surface);
         var offsetSec = new UiState<double>(config.OffsetSeconds);
+        var port = new UiState<double>(PluginSettingsHelper.NormalizePort(config.Port));
+        var fontSize = new UiState<double>(PluginSettingsHelper.NormalizeFontSize(config.FontSize));
+        var secondaryFontSize = new UiState<double>(PluginSettingsHelper.NormalizeSecondaryFontSize(config.SecondaryFontSize));
+        var activeColor = new UiState<string>(PluginSettingsHelper.NormalizeHexColor(config.ActiveColor, PluginSettingsHelper.DefaultActiveColor));
+        var inactiveColor = new UiState<string>(PluginSettingsHelper.NormalizeHexColor(config.InactiveColor, PluginSettingsHelper.DefaultInactiveColor));
 
         var root = new UiWidgetConfiguration
         {
@@ -330,13 +360,57 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
                         [
                             new UiNumberInput
                             {
+                                Key = "port",
+                                Label = "YTMDesktop Port",
+                                Description = "Local Companion Server port on 127.0.0.1 (default: 9863).",
+                                Min = 1.0,
+                                Max = 65535.0,
+                                Step = 1.0,
+                                Binding = Bind.To(port)
+                            },
+                            new UiNumberInput
+                            {
                                 Key = "offsetSeconds",
                                 Label = "Sync Offset (seconds)",
-                                Description = "Shift lyrics earlier (negative) or later (positive). Track & time come directly from YTMDesktop on port 9863.",
+                                Description = "Shift lyrics earlier (negative) or later (positive).",
                                 Min = -15.0,
                                 Max = 15.0,
                                 Step = 0.25,
                                 Binding = Bind.To(offsetSec)
+                            },
+                            new UiNumberInput
+                            {
+                                Key = "fontSize",
+                                Label = "Active Lyric Size (% of tile)",
+                                Description = "Current line size relative to tile basis (default: 13).",
+                                Min = 6.0,
+                                Max = 30.0,
+                                Step = 1.0,
+                                Binding = Bind.To(fontSize)
+                            },
+                            new UiNumberInput
+                            {
+                                Key = "secondaryFontSize",
+                                Label = "Previous / Next Line Size (% of tile)",
+                                Description = "Side lines size relative to tile basis (default: 8).",
+                                Min = 4.0,
+                                Max = 24.0,
+                                Step = 1.0,
+                                Binding = Bind.To(secondaryFontSize)
+                            },
+                            new UiColorInput
+                            {
+                                Key = "activeColor",
+                                Label = "Active Lyric Color (hex)",
+                                Description = "Hex color for the current line (e.g. #FF4E45).",
+                                Binding = Bind.To(activeColor)
+                            },
+                            new UiColorInput
+                            {
+                                Key = "inactiveColor",
+                                Label = "Previous / Next Line Color (hex)",
+                                Description = "Hex color for surrounding lines (e.g. #71717A).",
+                                Binding = Bind.To(inactiveColor)
                             }
                         ]
                     }

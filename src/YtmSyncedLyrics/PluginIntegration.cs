@@ -22,6 +22,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     private readonly List<LyricsTileSession> _activeTileSessions = [];
     private readonly SemaphoreSlim _outputVarLock = new(1, 1);
     private readonly SemaphoreSlim _hostCallLock = new(1, 1);
+    private readonly SemaphoreSlim _serviceLock = new(1, 1);
     private readonly Dictionary<string, Guid> _outputVarIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _lastPublishedValues = new(StringComparer.Ordinal);
 
@@ -31,6 +32,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
     private LyricWindow _lastWindow = new(string.Empty, "Connecting to YTMDesktop...", string.Empty);
+    private int _activePort = PluginSettingsHelper.DefaultPort;
     private long _lastHostCallTick;
     private bool _hasTrackWindow;
     private bool _disposed;
@@ -72,8 +74,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         _outputVarIds.Clear();
         _lastPublishedValues.Clear();
 
-        StartServices(context.Http.UserAgent);
-        _logger.Information("YTM Synced Lyrics initialized (direct YTMDesktop Companion API on 127.0.0.1:9863).");
+        StartServices(context.Http.UserAgent, _activePort);
+        _logger.Information("YTM Synced Lyrics initialized (direct YTMDesktop Companion API on 127.0.0.1:{Port}).", _activePort);
         return Task.CompletedTask;
     }
 
@@ -85,12 +87,12 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
     public IReadOnlyList<WidgetTypeDescriptor> GetWidgetTypes() => [LyricsWidgetInfo.Descriptor];
 
-    public Task<IUiSession?> CreateSessionAsync(UiSessionRequest request, CancellationToken cancellationToken)
+    public async Task<IUiSession?> CreateSessionAsync(UiSessionRequest request, CancellationToken cancellationToken)
     {
         if (LyricsWidgetInfo.MatchesSurface(request.Surface, UiSurfaceKinds.Config))
         {
             IUiSession configSession = new LyricsConfigSession(request.Surface);
-            return Task.FromResult<IUiSession?>(configSession);
+            return configSession;
         }
 
         bool isWidget = LyricsWidgetInfo.MatchesSurface(request.Surface, UiSurfaceKinds.Widget);
@@ -115,10 +117,26 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                 _activeTileSessions.Add(tileSession);
             }
 
-            StartServices(_context?.Http.UserAgent);
-            _logger.Information("Opened {Kind} tile session (offset={Offset}s).",
-                isPreview ? "PREVIEW" : "WIDGET", tileSession.OffsetSeconds);
-            return Task.FromResult<IUiSession?>(tileSession);
+            if (isWidget && !tileSession.IsSample)
+            {
+                await EnsurePortAsync(_context?.Http.UserAgent, tileSession.Port, cancellationToken);
+            }
+            else
+            {
+                StartServices(_context?.Http.UserAgent, _activePort);
+            }
+
+            _logger.Information(
+                "Opened {Kind} tile session (port={Port}, offset={Offset}s, size={FontSize}%/{SecondaryFontSize}%, colors={ActiveColor}/{InactiveColor}).",
+                isPreview ? "PREVIEW" : "WIDGET",
+                tileSession.Port,
+                tileSession.OffsetSeconds,
+                tileSession.FontSize,
+                tileSession.SecondaryFontSize,
+                tileSession.ActiveColor,
+                tileSession.InactiveColor);
+
+            return tileSession;
         }
 
         throw new NotSupportedException($"Unsupported UI surface kind '{request.Surface.Kind}'.");
@@ -173,9 +191,96 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         engine?.Dispose();
         _outputVarLock.Dispose();
         _hostCallLock.Dispose();
+        _serviceLock.Dispose();
     }
 
-    private void StartServices(string? userAgent)
+    private YtmDesktopClient CreateYtmClient(int port)
+    {
+        YtmDesktopClient? created = null;
+        created = new YtmDesktopClient(
+            port,
+            msg => _logger.Information("{Message}", msg),
+            (ex, msg) =>
+            {
+                if (ex != null)
+                    _logger.Warning(ex, "{Message}", msg);
+                else
+                    _logger.Warning("{Message}", msg);
+            });
+        created.StatusChanged += status =>
+        {
+            bool isCurrent;
+            lock (_loopLock)
+            {
+                isCurrent = ReferenceEquals(_ytmClient, created);
+            }
+
+            if (isCurrent && !_hasTrackWindow)
+            {
+                BroadcastToAllSessions(new LyricWindow(string.Empty, status, string.Empty));
+            }
+        };
+        return created;
+    }
+
+    private async Task EnsurePortAsync(string? userAgent, int desiredPort, CancellationToken ct)
+    {
+        if (_disposed) return;
+        int port = PluginSettingsHelper.NormalizePort(desiredPort);
+
+        bool acquired = false;
+        try
+        {
+            await _serviceLock.WaitAsync(ct);
+            acquired = true;
+
+            if (_disposed) return;
+
+            YtmDesktopClient? oldClient = null;
+            bool needsStart = false;
+
+            lock (_loopLock)
+            {
+                if (_loopTask == null || _loopTask.IsCompleted)
+                {
+                    _activePort = port;
+                    needsStart = true;
+                }
+                else if (_activePort != port || _ytmClient == null)
+                {
+                    oldClient = _ytmClient;
+                    _activePort = port;
+                    _hasTrackWindow = false;
+                    _ytmClient = CreateYtmClient(port);
+                    _ytmClient.Start();
+                }
+            }
+
+            if (needsStart)
+            {
+                StartServices(userAgent, port);
+            }
+            else if (oldClient != null)
+            {
+                _logger.Information("Switched YTMDesktop Companion API port to 127.0.0.1:{Port}.", port);
+                BroadcastToAllSessions(new LyricWindow(string.Empty, $"Connecting to YTMDesktop (port {port})...", string.Empty));
+                await oldClient.DisposeAsync();
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Shutting down
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { _serviceLock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private void StartServices(string? userAgent, int port)
     {
         if (_disposed) return;
 
@@ -184,6 +289,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             if (_loopTask != null && !_loopTask.IsCompleted)
                 return;
 
+            _activePort = PluginSettingsHelper.NormalizePort(port);
+
             _lyricsEngine?.Dispose();
             _lyricsEngine = new LyricsEngine(
                 userAgent,
@@ -191,30 +298,13 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                 (ex, msg) => _logger.Warning(ex, "{Message}", msg));
 
             _ytmClient?.Dispose();
-            _ytmClient = new YtmDesktopClient(
-                msg => _logger.Information("{Message}", msg),
-                (ex, msg) =>
-                {
-                    if (ex != null)
-                        _logger.Warning(ex, "{Message}", msg);
-                    else
-                        _logger.Warning("{Message}", msg);
-                });
-            _ytmClient.StatusChanged += status =>
-            {
-                if (!_hasTrackWindow)
-                {
-                    BroadcastToAllSessions(new LyricWindow(string.Empty, status, string.Empty));
-                }
-            };
+            _ytmClient = CreateYtmClient(_activePort);
             _ytmClient.Start();
 
             _loopCts?.Dispose();
             _loopCts = new CancellationTokenSource();
             var ct = _loopCts.Token;
-            var client = _ytmClient;
-            var engine = _lyricsEngine;
-            _loopTask = Task.Run(() => SyncLoopAsync(client, engine, ct));
+            _loopTask = Task.Run(() => SyncLoopAsync(ct));
         }
     }
 
@@ -254,7 +344,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         cts?.Dispose();
     }
 
-    private async Task SyncLoopAsync(YtmDesktopClient client, LyricsEngine engine, CancellationToken ct)
+    private async Task SyncLoopAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
 
@@ -262,6 +352,17 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         {
             try
             {
+                YtmDesktopClient? client;
+                LyricsEngine? engine;
+                lock (_loopLock)
+                {
+                    client = _ytmClient;
+                    engine = _lyricsEngine;
+                }
+
+                if (client == null || engine == null)
+                    continue;
+
                 var state = client.GetCurrentState();
                 if (state == null || string.IsNullOrWhiteSpace(state.Title))
                     continue;

@@ -20,8 +20,6 @@ public sealed record YtmPlaybackState(
 
 public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
 {
-    private const string BaseHttpUrl = "http://127.0.0.1:9863";
-    private const string RealtimeWsUrl = "ws://127.0.0.1:9863/socket.io/?EIO=4&transport=websocket";
     private const string RealtimeNamespace = "/api/v1/realtime";
     private const string AppId = "macrodeckytmlyrics";
     private const string AppName = "Macro Deck YTM Synced Lyrics";
@@ -41,12 +39,25 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
     private long _lastProgressTick;
     private bool _disposed;
 
+    public int Port { get; }
+    private string BaseHttpUrl => PluginSettingsHelper.BuildYtmBaseUrl(Port);
+    private string RealtimeWsUrl => PluginSettingsHelper.BuildYtmRealtimeWsUrl(Port);
+
     public event Action<string>? StatusChanged;
 
     public YtmDesktopClient(
         Action<string>? logInfo = null,
         Action<Exception?, string>? logWarn = null)
+        : this(PluginSettingsHelper.DefaultPort, logInfo, logWarn)
     {
+    }
+
+    public YtmDesktopClient(
+        int port,
+        Action<string>? logInfo,
+        Action<Exception?, string>? logWarn)
+    {
+        Port = PluginSettingsHelper.NormalizePort(port);
         _logInfo = logInfo;
         _logWarn = logWarn;
         _http = new HttpClient
@@ -132,7 +143,7 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
             catch (Exception ex)
             {
                 _logWarn?.Invoke(ex, "YTMDesktop connection error.");
-                ReportStatus("Cannot reach YTMDesktop (port 9863)");
+                ReportStatus($"Cannot reach YTMDesktop (port {Port})");
                 try
                 {
                     await Task.Delay(TimeSpan.FromSeconds(5), ct);
@@ -154,8 +165,8 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
                 return existing;
         }
 
-        ReportStatus("Requesting YTMDesktop pairing...");
-        _logInfo?.Invoke("No saved YTMDesktop token found; requesting pairing code...");
+        ReportStatus($"Requesting YTMDesktop pairing (port {Port})...");
+        _logInfo?.Invoke($"No saved YTMDesktop token found; requesting pairing code on port {Port}...");
 
         string codeJson = JsonSerializer.Serialize(new
         {

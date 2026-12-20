@@ -1,0 +1,7 @@
+bin/
+obj/
+artifacts/
+run.log
+*.macroDeckPlugin
+.vs/
+.vscode/

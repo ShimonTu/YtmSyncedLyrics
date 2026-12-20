@@ -42,7 +42,7 @@ public sealed class LocalizationTests
 	[Test]
 	public void The_catalog_is_scoped_to_the_plugin_id()
 	{
-		Assert.That(Strings.LocalizationCatalog.Scope, Is.EqualTo("plugin:com.yourname.ytm-synced-lyrics"));
+		Assert.That(Strings.LocalizationCatalog.Scope, Is.EqualTo("plugin:io.github.shimontu.ytm-synced-lyrics"));
 	}
 
 	[Test]

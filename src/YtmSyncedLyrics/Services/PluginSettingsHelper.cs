@@ -6,6 +6,9 @@ namespace YtmSyncedLyrics.Services;
 public static partial class PluginSettingsHelper
 {
     public const int DefaultPort = 9863;
+    public const double DefaultOffsetSeconds = 0.0;
+    public const double MinOffsetSeconds = -15.0;
+    public const double MaxOffsetSeconds = 15.0;
     public const double DefaultFontSize = 13.0;          // Maps to UiSize.FromBasis(0.13)
     public const double DefaultSecondaryFontSize = 8.0;  // Maps to UiSize.FromBasis(0.08)
     public const string DefaultActiveColor = "#FF4E45";
@@ -19,10 +22,11 @@ public static partial class PluginSettingsHelper
 
     public static int NormalizePort(double? rawPort)
     {
-        if (rawPort is null || double.IsNaN(rawPort.Value) || double.IsInfinity(rawPort.Value))
+        if (rawPort is null || !double.IsFinite(rawPort.Value))
             return DefaultPort;
 
-        return NormalizePort((int)Math.Round(rawPort.Value));
+        double rounded = Math.Round(rawPort.Value);
+        return rounded is >= 1 and <= 65535 ? (int)rounded : DefaultPort;
     }
 
     public static int ParsePort(string? rawPort)
@@ -30,9 +34,17 @@ public static partial class PluginSettingsHelper
             ? NormalizePort(parsed)
             : DefaultPort;
 
+    public static double NormalizeOffsetSeconds(double? rawOffset)
+    {
+        if (rawOffset is null || !double.IsFinite(rawOffset.Value))
+            return DefaultOffsetSeconds;
+
+        return Math.Clamp(rawOffset.Value, MinOffsetSeconds, MaxOffsetSeconds);
+    }
+
     public static double NormalizeFontSize(double? rawSize, double fallback = DefaultFontSize)
     {
-        if (rawSize is null || double.IsNaN(rawSize.Value) || double.IsInfinity(rawSize.Value))
+        if (rawSize is null || !double.IsFinite(rawSize.Value))
             return fallback;
 
         return Math.Clamp(rawSize.Value, 6.0, 30.0);
@@ -40,7 +52,7 @@ public static partial class PluginSettingsHelper
 
     public static double NormalizeSecondaryFontSize(double? rawSize, double fallback = DefaultSecondaryFontSize)
     {
-        if (rawSize is null || double.IsNaN(rawSize.Value) || double.IsInfinity(rawSize.Value))
+        if (rawSize is null || !double.IsFinite(rawSize.Value))
             return fallback;
 
         return Math.Clamp(rawSize.Value, 4.0, 24.0);

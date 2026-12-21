@@ -16,11 +16,13 @@ namespace YtmSyncedLyrics;
 
 public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider, IUiProvider, IDisposable
 {
+    private const long VarWarningIntervalMs = 60_000;
+
     private readonly ILogger _logger;
     private readonly object _sessionsLock = new();
     private readonly object _loopLock = new();
+    private readonly object _publishStateLock = new();
     private readonly List<LyricsTileSession> _activeTileSessions = [];
-    private readonly SemaphoreSlim _outputVarLock = new(1, 1);
     private readonly SemaphoreSlim _hostCallLock = new(1, 1);
     private readonly SemaphoreSlim _serviceLock = new(1, 1);
     private readonly Dictionary<string, Guid> _outputVarIds = new(StringComparer.Ordinal);
@@ -32,10 +34,14 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
     private LyricWindow _lastWindow = new(string.Empty, "Connecting to YTMDesktop...", string.Empty);
+    private LyricWindow? _pendingPublishWindow;
+    private bool _publishRunning;
+    private bool _pendingResetVars;
     private int _activePort = PluginSettingsHelper.DefaultPort;
     private long _lastHostCallTick;
+    private long _lastVarWarnTick;
     private bool _hasTrackWindow;
-    private bool _disposed;
+    private int _disposed;
 
     public PluginIntegration(ILogger logger)
     {
@@ -71,11 +77,20 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     public Task InitializeAsync(IIntegrationContext context)
     {
         _context = context;
-        _outputVarIds.Clear();
-        _lastPublishedValues.Clear();
+        lock (_publishStateLock)
+        {
+            _pendingResetVars = true;
+            _pendingPublishWindow = null;
+        }
 
-        StartServices(context.Http.UserAgent, _activePort);
-        _logger.Information("YTM Synced Lyrics initialized (direct YTMDesktop Companion API on 127.0.0.1:{Port}).", _activePort);
+        int port;
+        lock (_loopLock)
+        {
+            port = _activePort;
+        }
+
+        StartServices(context.Http.UserAgent, port);
+        _logger.Information("YTM Synced Lyrics initialized (direct YTMDesktop Companion API on 127.0.0.1:{Port}).", port);
         return Task.CompletedTask;
     }
 
@@ -100,10 +115,18 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
         if (isWidget || isPreview)
         {
+            LyricWindow initialWindow;
+            int currentPort;
+            lock (_loopLock)
+            {
+                initialWindow = _lastWindow;
+                currentPort = _activePort;
+            }
+
             LyricsTileSession? tileSession = null;
             tileSession = new LyricsTileSession(
                 request.Surface,
-                _lastWindow,
+                initialWindow,
                 removed =>
                 {
                     lock (_sessionsLock)
@@ -123,7 +146,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             }
             else
             {
-                StartServices(_context?.Http.UserAgent, _activePort);
+                StartServices(_context?.Http.UserAgent, currentPort);
             }
 
             _logger.Information(
@@ -144,6 +167,11 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
     public async Task ShutdownAsync()
     {
+        lock (_publishStateLock)
+        {
+            _pendingPublishWindow = null;
+        }
+
         await StopServicesAsync();
 
         List<LyricsTileSession> toClose;
@@ -163,8 +191,13 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        lock (_publishStateLock)
+        {
+            _pendingPublishWindow = null;
+        }
 
         CancellationTokenSource? cts;
         YtmDesktopClient? client;
@@ -189,7 +222,6 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
         client?.Dispose();
         engine?.Dispose();
-        _outputVarLock.Dispose();
         _hostCallLock.Dispose();
         _serviceLock.Dispose();
     }
@@ -207,17 +239,25 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                 else
                     _logger.Warning("{Message}", msg);
             });
-        created.StatusChanged += status =>
+        created.StatusUpdated += (status, forceShow) =>
         {
-            bool isCurrent;
+            var statusWindow = new LyricWindow(string.Empty, status, string.Empty);
+            bool shouldBroadcast;
             lock (_loopLock)
             {
-                isCurrent = ReferenceEquals(_ytmClient, created);
+                shouldBroadcast = ReferenceEquals(_ytmClient, created) && (forceShow || !_hasTrackWindow);
+                if (shouldBroadcast)
+                {
+                    if (forceShow)
+                        _hasTrackWindow = false;
+
+                    _lastWindow = statusWindow;
+                }
             }
 
-            if (isCurrent && !_hasTrackWindow)
+            if (shouldBroadcast)
             {
-                BroadcastToAllSessions(new LyricWindow(string.Empty, status, string.Empty));
+                UpdateAllSessions(statusWindow);
             }
         };
         return created;
@@ -225,7 +265,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
     private async Task EnsurePortAsync(string? userAgent, int desiredPort, CancellationToken ct)
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
         int port = PluginSettingsHelper.NormalizePort(desiredPort);
 
         bool acquired = false;
@@ -234,9 +274,10 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             await _serviceLock.WaitAsync(ct);
             acquired = true;
 
-            if (_disposed) return;
+            if (Volatile.Read(ref _disposed) != 0) return;
 
             YtmDesktopClient? oldClient = null;
+            LyricWindow? connectingWindow = null;
             bool needsStart = false;
 
             lock (_loopLock)
@@ -251,6 +292,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                     oldClient = _ytmClient;
                     _activePort = port;
                     _hasTrackWindow = false;
+                    connectingWindow = new LyricWindow(string.Empty, $"Connecting to YTMDesktop (port {port})...", string.Empty);
+                    _lastWindow = connectingWindow;
                     _ytmClient = CreateYtmClient(port);
                     _ytmClient.Start();
                 }
@@ -260,11 +303,25 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             {
                 StartServices(userAgent, port);
             }
-            else if (oldClient != null)
+            else if (connectingWindow != null)
             {
                 _logger.Information("Switched YTMDesktop Companion API port to 127.0.0.1:{Port}.", port);
-                BroadcastToAllSessions(new LyricWindow(string.Empty, $"Connecting to YTMDesktop (port {port})...", string.Empty));
-                await oldClient.DisposeAsync();
+
+                LyricWindow? windowToPush;
+                lock (_loopLock)
+                {
+                    windowToPush = _lastWindow == connectingWindow ? connectingWindow : null;
+                }
+
+                if (windowToPush != null)
+                {
+                    UpdateAllSessions(windowToPush);
+                }
+
+                if (oldClient != null)
+                {
+                    await oldClient.DisposeAsync();
+                }
             }
         }
         catch (ObjectDisposedException)
@@ -282,7 +339,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
     private void StartServices(string? userAgent, int port)
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
 
         lock (_loopLock)
         {
@@ -334,7 +391,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
         if (task != null)
         {
-            try { await task; } catch { /* ignored */ }
+            try { await task.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* ignored */ }
         }
 
         if (client != null)
@@ -348,65 +405,95 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
 
-        while (await timer.WaitForNextTickAsync(ct))
+        try
         {
-            try
+            while (await timer.WaitForNextTickAsync(ct))
             {
-                YtmDesktopClient? client;
-                LyricsEngine? engine;
-                lock (_loopLock)
+                try
                 {
-                    client = _ytmClient;
-                    engine = _lyricsEngine;
+                    YtmDesktopClient? client;
+                    LyricsEngine? engine;
+                    lock (_loopLock)
+                    {
+                        client = _ytmClient;
+                        engine = _lyricsEngine;
+                    }
+
+                    if (client == null || engine == null)
+                        continue;
+
+                    var state = client.GetCurrentState();
+                    if (state == null || string.IsNullOrWhiteSpace(state.Title))
+                        continue;
+
+                    await engine.LoadTrackAsync(state.Title, state.Artist, state.DurationSeconds, ct);
+
+                    // Re-read playback position after awaiting LRCLIB so timing is current
+                    var freshState = client.GetCurrentState();
+                    if (freshState == null ||
+                        !string.Equals(freshState.Title, state.Title, StringComparison.Ordinal) ||
+                        !string.Equals(freshState.Artist, state.Artist, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var baseWindow = engine.GetWindowAt(freshState.ProgressSeconds);
+                    bool windowChanged;
+                    lock (_loopLock)
+                    {
+                        if (ct.IsCancellationRequested)
+                            break;
+
+                        if (!ReferenceEquals(_ytmClient, client) || !ReferenceEquals(_lyricsEngine, engine))
+                            continue;
+
+                        windowChanged = !_hasTrackWindow || baseWindow != _lastWindow;
+                        if (windowChanged)
+                        {
+                            _hasTrackWindow = true;
+                            _lastWindow = baseWindow;
+                        }
+                    }
+
+                    if (windowChanged)
+                    {
+                        _logger.Information("Lyrics => [{Prev}] | [{Curr}] | [{Next}]",
+                            baseWindow.Previous, baseWindow.Current, baseWindow.Next);
+                        EnqueuePublishLyrics(baseWindow);
+                    }
+
+                    List<LyricsTileSession> sessions;
+                    lock (_sessionsLock)
+                    {
+                        sessions = [.. _activeTileSessions];
+                    }
+
+                    foreach (var session in sessions)
+                    {
+                        var window = Math.Abs(session.OffsetSeconds) < 0.001
+                            ? baseWindow
+                            : engine.GetWindowAt(Math.Max(0, freshState.ProgressSeconds + session.OffsetSeconds));
+                        session.UpdateWindow(window);
+                    }
                 }
-
-                if (client == null || engine == null)
-                    continue;
-
-                var state = client.GetCurrentState();
-                if (state == null || string.IsNullOrWhiteSpace(state.Title))
-                    continue;
-
-                await engine.LoadTrackAsync(state.Title, state.Artist);
-
-                var baseWindow = engine.GetWindowAt(state.ProgressSeconds);
-                if (!_hasTrackWindow || baseWindow != _lastWindow)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
-                    _hasTrackWindow = true;
-                    _lastWindow = baseWindow;
-                    _logger.Information("Lyrics => [{Prev}] | [{Curr}] | [{Next}]",
-                        baseWindow.Previous, baseWindow.Current, baseWindow.Next);
-                    _ = PublishLyricsAsync(baseWindow);
+                    break;
                 }
-
-                List<LyricsTileSession> sessions;
-                lock (_sessionsLock)
+                catch (Exception ex)
                 {
-                    sessions = [.. _activeTileSessions];
-                }
-
-                foreach (var session in sessions)
-                {
-                    var window = Math.Abs(session.OffsetSeconds) < 0.001
-                        ? baseWindow
-                        : engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + session.OffsetSeconds));
-                    session.UpdateWindow(window);
+                    _logger.Warning(ex, "Error in lyrics sync loop.");
                 }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                _logger.Warning(ex, "Error in lyrics sync loop.");
-            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Normal shutdown
         }
     }
 
-    private void BroadcastToAllSessions(LyricWindow window)
+    private void UpdateAllSessions(LyricWindow window)
     {
-        _lastWindow = window;
         List<LyricsTileSession> sessions;
         lock (_sessionsLock)
         {
@@ -419,52 +506,107 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         }
     }
 
-    private async Task PublishLyricsAsync(LyricWindow window)
+    private void EnqueuePublishLyrics(LyricWindow window)
     {
-        var context = _context;
-        if (context == null || _disposed) return;
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
 
-        bool acquired = false;
-        try
+        bool startWorker = false;
+        lock (_publishStateLock)
         {
-            await _outputVarLock.WaitAsync();
-            acquired = true;
-
-            await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_prev", window.Previous);
-            await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_current", window.Current);
-            await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_next", window.Next);
-        }
-        catch (ObjectDisposedException)
-        {
-            // Shutting down
-        }
-        catch (Exception ex)
-        {
-            _logger.Warning(ex, "Failed to publish ytm_lyric_* variables.");
-        }
-        finally
-        {
-            if (acquired)
+            _pendingPublishWindow = window;
+            if (!_publishRunning)
             {
-                try { _outputVarLock.Release(); } catch (ObjectDisposedException) { }
+                _publishRunning = true;
+                startWorker = true;
             }
+        }
+
+        if (startWorker)
+        {
+            _ = Task.Run(DrainPublishQueueAsync);
         }
     }
 
-    private async Task SetOutputVariableIfChangedAsync(IVariableApi variables, string name, string value)
+    private async Task DrainPublishQueueAsync()
     {
-        if (_lastPublishedValues.TryGetValue(name, out var prev) && prev == value)
+        while (true)
+        {
+            LyricWindow? next;
+            lock (_publishStateLock)
+            {
+                next = _pendingPublishWindow;
+                _pendingPublishWindow = null;
+                if (next == null || Volatile.Read(ref _disposed) != 0)
+                {
+                    _publishRunning = false;
+                    return;
+                }
+            }
+
+            CancellationToken ct;
+            bool active;
+            lock (_loopLock)
+            {
+                active = _loopCts != null && !_loopCts.IsCancellationRequested;
+                ct = _loopCts?.Token ?? CancellationToken.None;
+            }
+
+            if (!active)
+            {
+                lock (_publishStateLock)
+                {
+                    _pendingPublishWindow = null;
+                    _publishRunning = false;
+                    return;
+                }
+            }
+
+            await PublishLyricsAsync(next, ct);
+        }
+    }
+
+    private async Task PublishLyricsAsync(LyricWindow window, CancellationToken ct)
+    {
+        var context = _context;
+        if (context == null || Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
             return;
 
-        await _hostCallLock.WaitAsync();
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_prev", window.Previous, ct);
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_current", window.Current, ct);
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_next", window.Next, ct);
+    }
+
+    private async Task SetOutputVariableIfChangedAsync(IVariableApi variables, string name, string value, CancellationToken ct)
+    {
+        bool acquired = false;
         try
         {
+            await _hostCallLock.WaitAsync(ct);
+            acquired = true;
+
+            bool shouldReset;
+            lock (_publishStateLock)
+            {
+                shouldReset = _pendingResetVars;
+                _pendingResetVars = false;
+            }
+
+            if (shouldReset)
+            {
+                _outputVarIds.Clear();
+                _lastPublishedValues.Clear();
+            }
+
+            if (_lastPublishedValues.TryGetValue(name, out var prev) && prev == value)
+                return;
+
             long last = Interlocked.Read(ref _lastHostCallTick);
             if (last > 0)
             {
                 long elapsed = Environment.TickCount64 - last;
                 if (elapsed < 400)
-                    await Task.Delay((int)(400 - elapsed));
+                    await Task.Delay((int)(400 - elapsed), ct);
             }
 
             if (!_outputVarIds.TryGetValue(name, out var id))
@@ -481,9 +623,29 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             _lastPublishedValues[name] = value;
             Interlocked.Exchange(ref _lastHostCallTick, Environment.TickCount64);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Shutting down
+        }
+        catch (ObjectDisposedException)
+        {
+            // Shutting down
+        }
+        catch (Exception ex)
+        {
+            long now = Environment.TickCount64;
+            if (now - _lastVarWarnTick >= VarWarningIntervalMs)
+            {
+                _lastVarWarnTick = now;
+                _logger.Warning(ex, "Failed to publish variable {VariableName}.", name);
+            }
+        }
         finally
         {
-            _hostCallLock.Release();
+            if (acquired)
+            {
+                try { _hostCallLock.Release(); } catch (ObjectDisposedException) { }
+            }
         }
     }
 }

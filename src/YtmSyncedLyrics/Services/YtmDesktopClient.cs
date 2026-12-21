@@ -3,6 +3,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.WebSockets;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -15,7 +16,8 @@ public sealed record YtmPlaybackState(
     string Title,
     string Artist,
     double ProgressSeconds,
-    bool IsPlaying
+    bool IsPlaying,
+    double? DurationSeconds = null
 );
 
 public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
@@ -23,27 +25,39 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
     private const string RealtimeNamespace = "/api/v1/realtime";
     private const string AppId = "macrodeckytmlyrics";
     private const string AppName = "Macro Deck YTM Synced Lyrics";
-    private const string AppVersion = "1.0.0";
+    private const string PluginDataDirEnvVar = "MACRO_DECK_PLUGIN_DATA_DIRECTORY";
+    private const int MaxWsMessageBytes = 1024 * 1024;
+    private const long ConnectionWarningIntervalMs = 60_000;
+
+    private static readonly string AppVersion = ResolveAppVersion();
 
     private readonly HttpClient _http;
     private readonly Action<string>? _logInfo;
     private readonly Action<Exception?, string>? _logWarn;
-    private readonly string _tokenPath;
+    private readonly string? _tokenPath;
     private readonly object _stateLock = new();
     private readonly object _lifeLock = new();
+    private readonly object _tokenLock = new();
 
     private CancellationTokenSource? _cts;
     private Task? _runnerTask;
     private YtmPlaybackState? _latestState;
+    private string? _sessionToken;
     private double _lastProgressSeconds;
     private long _lastProgressTick;
-    private bool _disposed;
+    private int _consecutiveFailures;
+    private long _lastConnWarnTick;
+    private string _lastConnWarnMessage = string.Empty;
+    private string _lastReportedStatus = string.Empty;
+    private bool _lastReportedForce;
+    private int _disposed;
 
     public int Port { get; }
     private string BaseHttpUrl => PluginSettingsHelper.BuildYtmBaseUrl(Port);
     private string RealtimeWsUrl => PluginSettingsHelper.BuildYtmRealtimeWsUrl(Port);
 
     public event Action<string>? StatusChanged;
+    public event Action<string, bool>? StatusUpdated;
 
     public YtmDesktopClient(
         Action<string>? logInfo = null,
@@ -55,26 +69,65 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
     public YtmDesktopClient(
         int port,
         Action<string>? logInfo,
-        Action<Exception?, string>? logWarn)
+        Action<Exception?, string>? logWarn,
+        string? dataDirectory = null)
     {
         Port = PluginSettingsHelper.NormalizePort(port);
         _logInfo = logInfo;
         _logWarn = logWarn;
-        _http = new HttpClient
+
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            ConnectTimeout = TimeSpan.FromSeconds(10)
+        };
+        _http = new HttpClient(handler, disposeHandler: true)
         {
             Timeout = TimeSpan.FromSeconds(45) // YTMDesktop auth prompt allows up to 30s
         };
 
-        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
-        _tokenPath = Path.Combine(appData, "YtmSyncedLyrics", "token.txt");
+        _tokenPath = ResolveTokenPath(dataDirectory, _logWarn);
+        if (_tokenPath == null)
+        {
+            _logWarn?.Invoke(null, $"{PluginDataDirEnvVar} is not set or invalid; YTMDesktop pairing token will be kept in memory for this session only.");
+        }
+    }
+
+    private static string ResolveAppVersion()
+    {
+        var version = Assembly.GetExecutingAssembly().GetName().Version;
+        return version == null ? "1.0.0" : $"{version.Major}.{version.Minor}.{Math.Max(0, version.Build)}";
+    }
+
+    private static string? ResolveTokenPath(string? dataDirectory, Action<Exception?, string>? logWarn)
+    {
+        try
+        {
+            string? dir = string.IsNullOrWhiteSpace(dataDirectory)
+                ? Environment.GetEnvironmentVariable(PluginDataDirEnvVar)
+                : dataDirectory;
+
+            if (string.IsNullOrWhiteSpace(dir))
+                return null;
+
+            string fullDir = Path.GetFullPath(dir.Trim());
+            return Path.Combine(fullDir, "token.txt");
+        }
+        catch (Exception ex)
+        {
+            logWarn?.Invoke(ex, $"Invalid {PluginDataDirEnvVar} path; falling back to in-memory token storage.");
+            return null;
+        }
     }
 
     public void Start()
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
 
         lock (_lifeLock)
         {
+            if (Volatile.Read(ref _disposed) != 0) return;
             if (_runnerTask != null && !_runnerTask.IsCompleted)
                 return;
 
@@ -96,7 +149,7 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
             if (_latestState.IsPlaying && _lastProgressTick > 0)
             {
                 double elapsed = (Environment.TickCount64 - _lastProgressTick) / 1000.0;
-                if (elapsed > 0)
+                if (elapsed > 0 && double.IsFinite(elapsed))
                     progress += elapsed;
             }
 
@@ -106,34 +159,47 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
 
     private async Task RunLoopAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested && !_disposed)
+        while (!ct.IsCancellationRequested && Volatile.Read(ref _disposed) == 0)
         {
             try
             {
                 string? token = await LoadOrRequestTokenAsync(ct);
                 if (string.IsNullOrWhiteSpace(token))
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(10), ct);
+                    await DelaySafeAsync(TimeSpan.FromSeconds(10), ct);
                     continue;
                 }
 
-                bool authRejected = await RunSocketIoSessionAsync(token, ct);
-                if (authRejected)
+                var wsResult = await RunSocketIoSessionAsync(token, ct);
+                if (wsResult == SessionOutcome.AuthRejected)
                 {
-                    ClearSavedToken();
-                    ReportStatus("YTMDesktop token rejected — re-pairing...");
-                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                    HandleAuthRejected();
+                    await DelaySafeAsync(TimeSpan.FromSeconds(3), ct);
                     continue;
+                }
+
+                if (wsResult == SessionOutcome.ConnectedThenClosed)
+                {
+                    ResetFailureTracking();
                 }
 
                 // Fallback REST polling (spaced >= 6s to respect YTMDesktop's REST rate limit)
-                authRejected = await RunRestFallbackBurstAsync(token, ct);
-                if (authRejected)
+                var restResult = await RunRestFallbackBurstAsync(token, ct);
+                if (restResult == SessionOutcome.AuthRejected)
                 {
-                    ClearSavedToken();
-                    ReportStatus("YTMDesktop token rejected — re-pairing...");
-                    await Task.Delay(TimeSpan.FromSeconds(3), ct);
+                    HandleAuthRejected();
+                    await DelaySafeAsync(TimeSpan.FromSeconds(3), ct);
                     continue;
+                }
+
+                if (restResult == SessionOutcome.Succeeded)
+                {
+                    ResetFailureTracking();
+                }
+                else if (wsResult != SessionOutcome.ConnectedThenClosed)
+                {
+                    HandleConnectionFailure(null, $"Cannot reach YTMDesktop (port {Port})");
+                    await DelayWithBackoffAsync(ct);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -142,30 +208,79 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
             }
             catch (Exception ex)
             {
-                _logWarn?.Invoke(ex, "YTMDesktop connection error.");
-                ReportStatus($"Cannot reach YTMDesktop (port {Port})");
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(5), ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
+                HandleConnectionFailure(ex, $"Cannot reach YTMDesktop (port {Port})");
+                await DelayWithBackoffAsync(ct);
             }
+        }
+    }
+
+    private void HandleAuthRejected()
+    {
+        ClearLatestState();
+        ClearSavedToken();
+        ResetFailureTracking();
+        ReportStatus("YTMDesktop token rejected — re-pairing...", forceShow: true);
+    }
+
+    private void HandleConnectionFailure(Exception? ex, string statusText)
+    {
+        long now = Environment.TickCount64;
+        string errorKey = ex?.Message ?? statusText;
+        bool shouldLog = _consecutiveFailures == 0 ||
+                         !string.Equals(errorKey, _lastConnWarnMessage, StringComparison.Ordinal) ||
+                         now - _lastConnWarnTick >= ConnectionWarningIntervalMs;
+
+        _consecutiveFailures = Math.Min(_consecutiveFailures + 1, 10);
+
+        if (shouldLog)
+        {
+            _lastConnWarnTick = now;
+            _lastConnWarnMessage = errorKey;
+            if (ex != null)
+                _logWarn?.Invoke(ex, $"YTMDesktop connection error on 127.0.0.1:{Port} (attempt {_consecutiveFailures}).");
+            else
+                _logWarn?.Invoke(null, $"Cannot reach YTMDesktop on 127.0.0.1:{Port} (attempt {_consecutiveFailures}).");
+        }
+
+        // Clear stale lyric state only when unreachable (not during transient WS-only drops)
+        ClearLatestState();
+        ReportStatus(statusText, forceShow: true);
+    }
+
+    private void ResetFailureTracking()
+    {
+        _consecutiveFailures = 0;
+        _lastConnWarnMessage = string.Empty;
+        _lastConnWarnTick = 0;
+    }
+
+    private Task DelayWithBackoffAsync(CancellationToken ct)
+    {
+        int shift = Math.Min(Math.Max(0, _consecutiveFailures - 1), 3);
+        int baseSeconds = Math.Min(30, 5 * (1 << shift)); // 5s -> 10s -> 20s -> 30s
+        int jitterMs = Random.Shared.Next(0, 1000);
+        return DelaySafeAsync(TimeSpan.FromMilliseconds((baseSeconds * 1000) + jitterMs), ct);
+    }
+
+    private static async Task DelaySafeAsync(TimeSpan delay, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(delay, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // Caller checks ct on next loop iteration
         }
     }
 
     private async Task<string?> LoadOrRequestTokenAsync(CancellationToken ct)
     {
-        if (File.Exists(_tokenPath))
-        {
-            string existing = (await File.ReadAllTextAsync(_tokenPath, ct)).Trim();
-            if (!string.IsNullOrWhiteSpace(existing))
-                return existing;
-        }
+        string? cached = ReadCachedToken();
+        if (!string.IsNullOrWhiteSpace(cached))
+            return cached;
 
-        ReportStatus($"Requesting YTMDesktop pairing (port {Port})...");
+        ReportStatus($"Requesting YTMDesktop pairing (port {Port})...", forceShow: true);
         _logInfo?.Invoke($"No saved YTMDesktop token found; requesting pairing code on port {Port}...");
 
         string codeJson = JsonSerializer.Serialize(new
@@ -180,7 +295,8 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
 
         if (codeResp.StatusCode == HttpStatusCode.Forbidden)
         {
-            ReportStatus("Enable Companion Auth in YTMDesktop Settings");
+            ClearLatestState();
+            ReportStatus("Enable Companion Auth in YTMDesktop Settings", forceShow: true);
             _logWarn?.Invoke(null, "YTMDesktop returned 403 on /auth/requestcode. Enable Companion Server authorization in YTMDesktop Settings -> Integrations.");
             return null;
         }
@@ -188,22 +304,36 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         if (!codeResp.IsSuccessStatusCode)
         {
             string body = await codeResp.Content.ReadAsStringAsync(ct);
-            ReportStatus($"YTMDesktop pairing failed ({(int)codeResp.StatusCode})");
+            ClearLatestState();
+            ReportStatus($"YTMDesktop pairing failed ({(int)codeResp.StatusCode})", forceShow: true);
             _logWarn?.Invoke(null, $"POST /api/v1/auth/requestcode failed: {(int)codeResp.StatusCode} {body}");
             return null;
         }
 
         string codeBody = await codeResp.Content.ReadAsStringAsync(ct);
-        using var codeDoc = JsonDocument.Parse(codeBody);
-        if (!codeDoc.RootElement.TryGetProperty("code", out var codeProp) ||
-            codeProp.ValueKind != JsonValueKind.String)
+        string code;
+        try
         {
-            _logWarn?.Invoke(null, $"Unexpected /auth/requestcode response: {codeBody}");
+            using var codeDoc = JsonDocument.Parse(codeBody);
+            if (!codeDoc.RootElement.TryGetProperty("code", out var codeProp) ||
+                codeProp.ValueKind != JsonValueKind.String)
+            {
+                _logWarn?.Invoke(null, $"Unexpected /auth/requestcode response: {codeBody}");
+                return null;
+            }
+
+            code = codeProp.GetString() ?? string.Empty;
+        }
+        catch (JsonException ex)
+        {
+            _logWarn?.Invoke(ex, "Invalid JSON received from /api/v1/auth/requestcode.");
             return null;
         }
 
-        string code = codeProp.GetString() ?? string.Empty;
-        ReportStatus($"Click Allow in YTMDesktop (code: {code})");
+        if (string.IsNullOrWhiteSpace(code))
+            return null;
+
+        ReportStatus($"Click Allow in YTMDesktop (code: {code})", forceShow: true);
         _logInfo?.Invoke($"Pairing code received ({code}). Waiting for you to click Allow in YouTube Music Desktop App...");
 
         string reqJson = JsonSerializer.Serialize(new
@@ -218,56 +348,179 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         if (!reqResp.IsSuccessStatusCode)
         {
             string errBody = await reqResp.Content.ReadAsStringAsync(ct);
-            ReportStatus("YTMDesktop pairing denied or timed out");
+            ClearLatestState();
+            ReportStatus("YTMDesktop pairing denied or timed out", forceShow: true);
             _logWarn?.Invoke(null, $"POST /api/v1/auth/request failed: {(int)reqResp.StatusCode} {errBody}");
             return null;
         }
 
         string tokenBody = await reqResp.Content.ReadAsStringAsync(ct);
-        using var tokenDoc = JsonDocument.Parse(tokenBody);
-        if (!tokenDoc.RootElement.TryGetProperty("token", out var tokenProp) ||
-            tokenProp.ValueKind != JsonValueKind.String)
+        string token;
+        try
         {
-            _logWarn?.Invoke(null, $"Unexpected /auth/request response: {tokenBody}");
+            using var tokenDoc = JsonDocument.Parse(tokenBody);
+            if (!tokenDoc.RootElement.TryGetProperty("token", out var tokenProp) ||
+                tokenProp.ValueKind != JsonValueKind.String)
+            {
+                _logWarn?.Invoke(null, "Unexpected /auth/request response (missing token field).");
+                return null;
+            }
+
+            token = tokenProp.GetString() ?? string.Empty;
+        }
+        catch (JsonException ex)
+        {
+            _logWarn?.Invoke(ex, "Invalid JSON received from /api/v1/auth/request.");
             return null;
         }
 
-        string token = tokenProp.GetString() ?? string.Empty;
         if (string.IsNullOrWhiteSpace(token))
             return null;
 
-        string? dir = Path.GetDirectoryName(_tokenPath);
-        if (!string.IsNullOrEmpty(dir))
-            Directory.CreateDirectory(dir);
-
-        await File.WriteAllTextAsync(_tokenPath, token, ct);
-        _logInfo?.Invoke($"YTMDesktop paired! Token saved to {_tokenPath}");
+        SaveToken(token);
+        ResetFailureTracking();
         return token;
     }
 
-    private async Task<bool> RunSocketIoSessionAsync(string token, CancellationToken ct)
+    private string? ReadCachedToken()
+    {
+        lock (_tokenLock)
+        {
+            if (!string.IsNullOrWhiteSpace(_sessionToken))
+                return _sessionToken;
+
+            if (_tokenPath == null)
+                return null;
+
+            try
+            {
+                if (!File.Exists(_tokenPath))
+                    return null;
+
+                string existing = File.ReadAllText(_tokenPath).Trim();
+                if (!string.IsNullOrWhiteSpace(existing))
+                {
+                    _sessionToken = existing;
+                    return existing;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logWarn?.Invoke(ex, "Failed to read YTMDesktop pairing token from the Macro Deck plugin data directory.");
+            }
+
+            return null;
+        }
+    }
+
+    private void SaveToken(string token)
+    {
+        lock (_tokenLock)
+        {
+            _sessionToken = token;
+
+            if (_tokenPath == null)
+            {
+                _logInfo?.Invoke("YTMDesktop paired! Token cached in memory for this session.");
+                return;
+            }
+
+            string? tempPath = null;
+            try
+            {
+                string? dir = Path.GetDirectoryName(_tokenPath);
+                if (!string.IsNullOrEmpty(dir))
+                    Directory.CreateDirectory(dir);
+
+                tempPath = Path.Combine(dir ?? ".", $".token.{Guid.NewGuid():N}.tmp");
+                File.WriteAllText(tempPath, token, new UTF8Encoding(false));
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    try
+                    {
+                        File.SetUnixFileMode(tempPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                    }
+                    catch
+                    {
+                        // Filesystem may not support POSIX permissions
+                    }
+                }
+
+                File.Move(tempPath, _tokenPath, overwrite: true);
+                tempPath = null;
+                _logInfo?.Invoke("YTMDesktop paired! Token saved to the Macro Deck plugin data directory.");
+            }
+            catch (Exception ex)
+            {
+                _logWarn?.Invoke(ex, "Failed to persist YTMDesktop pairing token to the Macro Deck plugin data directory; keeping token in memory for this session.");
+            }
+            finally
+            {
+                if (tempPath != null)
+                {
+                    try { File.Delete(tempPath); } catch { /* ignored */ }
+                }
+            }
+        }
+    }
+
+    private async Task<SessionOutcome> RunSocketIoSessionAsync(string token, CancellationToken ct)
     {
         using var ws = new ClientWebSocket();
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
 
-        try
+        using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
-            _logInfo?.Invoke($"Connecting to YTMDesktop Socket.IO at {RealtimeWsUrl}...");
-            await ws.ConnectAsync(new Uri(RealtimeWsUrl), ct);
-        }
-        catch (Exception ex)
-        {
-            _logWarn?.Invoke(ex, "Socket.IO WebSocket connect failed; falling back to REST /api/v1/state.");
-            return false;
+            connectCts.CancelAfter(TimeSpan.FromSeconds(10));
+            try
+            {
+                _logInfo?.Invoke($"Connecting to YTMDesktop Socket.IO at {RealtimeWsUrl}...");
+                await ws.ConnectAsync(new Uri(RealtimeWsUrl), connectCts.Token);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                if (_consecutiveFailures == 0)
+                    _logWarn?.Invoke(ex, "Socket.IO WebSocket connect failed; falling back to REST /api/v1/state.");
+                return SessionOutcome.Failed;
+            }
         }
 
         bool namespaceConnected = false;
+        var receiveTimeout = TimeSpan.FromSeconds(60);
         var buffer = new byte[8192];
 
         while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
         {
-            string? message = await ReceiveTextMessageAsync(ws, buffer, ct);
-            if (message == null)
+            string? message;
+            using (var recvCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                recvCts.CancelAfter(receiveTimeout);
+                try
+                {
+                    message = await ReceiveTextMessageAsync(ws, buffer, recvCts.Token);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    _logWarn?.Invoke(null, "YTMDesktop Socket.IO timed out waiting for heartbeat; reconnecting.");
+                    break;
+                }
+                catch (Exception ex) when (ex is WebSocketException or IOException)
+                {
+                    _logWarn?.Invoke(ex, "YTMDesktop Socket.IO connection dropped.");
+                    break;
+                }
+            }
+
+            if (message == null || message == "1")
                 break;
 
             if (message == "2")
@@ -278,23 +531,31 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
 
             if (message.StartsWith('0'))
             {
+                receiveTimeout = ParseEngineIoTimeout(message, receiveTimeout);
                 string authPayload = JsonSerializer.Serialize(new { token });
                 await SendTextAsync(ws, $"40{RealtimeNamespace},{authPayload}", ct);
                 continue;
             }
 
-            if (message.StartsWith($"40{RealtimeNamespace}", StringComparison.Ordinal))
+            if (IsNamespacePacket(message, "40"))
             {
                 namespaceConnected = true;
+                ResetFailureTracking();
                 _logInfo?.Invoke("Connected to YTMDesktop realtime Socket.IO!");
-                ReportStatus("Connected — play a song");
+                ReportStatus("Connected — play a song", forceShow: GetCurrentState() == null);
                 continue;
             }
 
-            if (message.StartsWith($"44{RealtimeNamespace}", StringComparison.Ordinal))
+            if (IsNamespacePacket(message, "44"))
             {
-                _logWarn?.Invoke(null, $"YTMDesktop realtime auth rejected: {message}");
-                return true;
+                _logWarn?.Invoke(null, "YTMDesktop realtime auth rejected; clearing saved token.");
+                return SessionOutcome.AuthRejected;
+            }
+
+            if (IsNamespacePacket(message, "41"))
+            {
+                _logInfo?.Invoke("YTMDesktop closed the realtime namespace; reconnecting.");
+                break;
             }
 
             string eventPrefix = $"42{RealtimeNamespace},";
@@ -305,40 +566,85 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
             }
         }
 
-        if (!namespaceConnected)
+        if (!namespaceConnected && _consecutiveFailures == 0)
             _logWarn?.Invoke(null, "Socket.IO closed before entering /api/v1/realtime; trying REST fallback.");
 
-        return false;
+        return namespaceConnected ? SessionOutcome.ConnectedThenClosed : SessionOutcome.Failed;
     }
 
-    private async Task<bool> RunRestFallbackBurstAsync(string token, CancellationToken ct)
+    private static bool IsNamespacePacket(string message, string code)
     {
-        for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
+        string prefix = code + RealtimeNamespace;
+        if (!message.StartsWith(prefix, StringComparison.Ordinal))
+            return false;
+
+        return message.Length == prefix.Length || message[prefix.Length] is ',' or '?';
+    }
+
+    private static TimeSpan ParseEngineIoTimeout(string openPacket, TimeSpan fallback)
+    {
+        try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseHttpUrl}/api/v1/state");
-            request.Headers.TryAddWithoutValidation("Authorization", token);
-
-            using var resp = await _http.SendAsync(request, ct);
-            if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                return true;
-
-            if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+            using var doc = JsonDocument.Parse(openPacket[1..]);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("pingInterval", out var pi) && pi.TryGetInt64(out long piMs) &&
+                doc.RootElement.TryGetProperty("pingTimeout", out var pt) && pt.TryGetInt64(out long ptMs))
             {
-                await Task.Delay(TimeSpan.FromSeconds(10), ct);
-                continue;
+                long totalMs = Math.Clamp(piMs + ptMs + 10_000, 15_000, 120_000);
+                return TimeSpan.FromMilliseconds(totalMs);
             }
-
-            if (resp.IsSuccessStatusCode)
-            {
-                string json = await resp.Content.ReadAsStringAsync(ct);
-                using var doc = JsonDocument.Parse(json);
-                UpdateStateFromJson(doc.RootElement);
-            }
-
-            await Task.Delay(TimeSpan.FromSeconds(6), ct);
+        }
+        catch (JsonException)
+        {
+            // Keep fallback timeout
         }
 
-        return false;
+        return fallback;
+    }
+
+    private async Task<SessionOutcome> RunRestFallbackBurstAsync(string token, CancellationToken ct)
+    {
+        bool anySuccess = false;
+
+        for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
+        {
+            try
+            {
+                using var request = new HttpRequestMessage(HttpMethod.Get, $"{BaseHttpUrl}/api/v1/state");
+                request.Headers.TryAddWithoutValidation("Authorization", token);
+
+                using var resp = await _http.SendAsync(request, ct);
+                if (resp.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                    return SessionOutcome.AuthRejected;
+
+                if (resp.StatusCode == HttpStatusCode.TooManyRequests)
+                {
+                    await DelaySafeAsync(TimeSpan.FromSeconds(10), ct);
+                    continue;
+                }
+
+                if (resp.IsSuccessStatusCode)
+                {
+                    string json = await resp.Content.ReadAsStringAsync(ct);
+                    using var doc = JsonDocument.Parse(json);
+                    UpdateStateFromJson(doc.RootElement);
+                    anySuccess = true;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+            {
+                if (!anySuccess)
+                    return SessionOutcome.Failed;
+            }
+
+            await DelaySafeAsync(TimeSpan.FromSeconds(6), ct);
+        }
+
+        return anySuccess ? SessionOutcome.Succeeded : SessionOutcome.Failed;
     }
 
     private void HandleEventArray(string jsonArray)
@@ -369,6 +675,7 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         string videoId = string.Empty;
         string title = string.Empty;
         string author = string.Empty;
+        double? durationSeconds = null;
 
         if (state.TryGetProperty("video", out var video) && video.ValueKind == JsonValueKind.Object)
         {
@@ -380,6 +687,15 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
 
             if (video.TryGetProperty("author", out var authorProp) && authorProp.ValueKind == JsonValueKind.String)
                 author = authorProp.GetString() ?? string.Empty;
+
+            if (video.TryGetProperty("durationSeconds", out var durProp) &&
+                durProp.ValueKind == JsonValueKind.Number &&
+                durProp.TryGetDouble(out double parsedDur) &&
+                double.IsFinite(parsedDur) &&
+                parsedDur > 0)
+            {
+                durationSeconds = parsedDur;
+            }
         }
 
         double progress = 0;
@@ -389,9 +705,10 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         {
             if (player.TryGetProperty("videoProgress", out var progProp) &&
                 progProp.ValueKind == JsonValueKind.Number &&
-                progProp.TryGetDouble(out double parsedProg))
+                progProp.TryGetDouble(out double parsedProg) &&
+                double.IsFinite(parsedProg))
             {
-                progress = parsedProg;
+                progress = Math.Max(0, parsedProg);
             }
 
             if (player.TryGetProperty("trackState", out var tsProp) &&
@@ -407,9 +724,10 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         {
             trackChanged = _latestState == null ||
                            !string.Equals(_latestState.VideoId, videoId, StringComparison.Ordinal) ||
-                           !string.Equals(_latestState.Title, title, StringComparison.Ordinal);
+                           !string.Equals(_latestState.Title, title, StringComparison.Ordinal) ||
+                           !string.Equals(_latestState.Artist, author, StringComparison.Ordinal);
 
-            _latestState = new YtmPlaybackState(videoId, title, author, progress, isPlaying);
+            _latestState = new YtmPlaybackState(videoId, title, author, progress, isPlaying, durationSeconds);
             _lastProgressSeconds = progress;
             _lastProgressTick = Environment.TickCount64;
         }
@@ -420,20 +738,51 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         }
     }
 
-    private void ClearSavedToken()
+    private void ClearLatestState()
     {
-        try
+        lock (_stateLock)
         {
-            if (File.Exists(_tokenPath))
-                File.Delete(_tokenPath);
-        }
-        catch
-        {
-            // Ignore cleanup failure
+            _latestState = null;
+            _lastProgressSeconds = 0;
+            _lastProgressTick = 0;
         }
     }
 
-    private void ReportStatus(string status) => StatusChanged?.Invoke(status);
+    private void ClearSavedToken()
+    {
+        lock (_tokenLock)
+        {
+            _sessionToken = null;
+
+            if (_tokenPath == null)
+                return;
+
+            try
+            {
+                if (File.Exists(_tokenPath))
+                    File.Delete(_tokenPath);
+            }
+            catch (Exception ex)
+            {
+                _logWarn?.Invoke(ex, "Failed to delete rejected YTMDesktop pairing token.");
+            }
+        }
+    }
+
+    private void ReportStatus(string status, bool forceShow = false)
+    {
+        lock (_stateLock)
+        {
+            if (string.Equals(_lastReportedStatus, status, StringComparison.Ordinal) && _lastReportedForce == forceShow)
+                return;
+
+            _lastReportedStatus = status;
+            _lastReportedForce = forceShow;
+        }
+
+        StatusChanged?.Invoke(status);
+        StatusUpdated?.Invoke(status, forceShow);
+    }
 
     private static async Task<string?> ReceiveTextMessageAsync(
         ClientWebSocket ws,
@@ -448,7 +797,12 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
                 return null;
 
             if (result.Count > 0)
+            {
+                if (ms.Length + result.Count > MaxWsMessageBytes)
+                    throw new IOException("WebSocket message exceeded maximum allowed size.");
+
                 ms.Write(buffer, 0, result.Count);
+            }
 
             if (result.EndOfMessage)
                 break;
@@ -457,16 +811,18 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
     }
 
-    private static Task SendTextAsync(ClientWebSocket ws, string text, CancellationToken ct)
+    private static async Task SendTextAsync(ClientWebSocket ws, string text, CancellationToken ct)
     {
+        using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        sendCts.CancelAfter(TimeSpan.FromSeconds(5));
         byte[] bytes = Encoding.UTF8.GetBytes(text);
-        return ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, ct);
+        await ws.SendAsync(new ArraySegment<byte>(bytes), WebSocketMessageType.Text, true, sendCts.Token);
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
 
         CancellationTokenSource? cts;
         Task? task;
@@ -483,24 +839,45 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
         }
 
+        bool taskFinished = true;
         if (task != null)
         {
-            try { await task; } catch { /* ignored */ }
+            try
+            {
+                await task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch
+            {
+                taskFinished = task.IsCompleted;
+            }
         }
 
-        cts?.Dispose();
-        _http.Dispose();
+        if (taskFinished)
+        {
+            cts?.Dispose();
+            _http.Dispose();
+        }
+        else if (task != null)
+        {
+            _ = task.ContinueWith(_ =>
+            {
+                cts?.Dispose();
+                _http.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
 
         CancellationTokenSource? cts;
+        Task? task;
         lock (_lifeLock)
         {
             cts = _cts;
+            task = _runnerTask;
             _cts = null;
             _runnerTask = null;
         }
@@ -508,9 +885,28 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         if (cts != null)
         {
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
-            cts.Dispose();
         }
 
-        _http.Dispose();
+        if (task == null || task.IsCompleted)
+        {
+            cts?.Dispose();
+            _http.Dispose();
+        }
+        else
+        {
+            _ = task.ContinueWith(_ =>
+            {
+                cts?.Dispose();
+                _http.Dispose();
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+
+    private enum SessionOutcome
+    {
+        Failed,
+        ConnectedThenClosed,
+        Succeeded,
+        AuthRejected
     }
 }

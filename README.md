@@ -1,17 +1,30 @@
 # YTM Synced Lyrics
 
+<a href="https://macro-deck.app/store/io.github.shimontu.ytm-synced-lyrics"><img alt="Open in the Macro Deck Store" src="https://assets.macro-deck.app/branding/Open%20in%20the%20Macro%20Deck%20Store%20Badge%20Dark.png" height="56"></a>
+
 A Macro Deck 3 plugin that connects locally to YouTube Music Desktop App's Companion Server and displays real-time synced lyrics from [LRCLIB](https://lrclib.net/).
 
 ## Requirements
-- **Macro Deck 3**
-- **.NET 10 runtime**
-- **YouTube Music Desktop App** with its Companion Server enabled on the default port (`9863`)
+- **Macro Deck 3** (`>=3.0.0-0`)
+- **.NET 10 runtime** (`FrameworkDependent`; entrypoints for `win-x64`, `osx-arm64`, and `linux-x64`)
+- **YouTube Music Desktop App 2.0.6+** with **Companion Server** enabled (default port `9863`, configurable)
 
 ## Setup
 1. Install the plugin in Macro Deck 3 and add the **YTM Synced Lyrics** widget tile to your deck.
-2. Start playing a song in YouTube Music Desktop App.
-3. Click **Allow** once when YTMDesktop displays the pairing prompt for **Macro Deck YTM Synced Lyrics**.
-4. Optional: edit the tile to adjust **Sync Offset (seconds)** if lyrics run slightly early or late.
+2. In YouTube Music Desktop App, open **Settings → Integrations**, enable **Companion Server** (note the port if you changed it from `9863`), and toggle on **Companion Authorization** for initial pairing.
+3. Start playing a song in YouTube Music Desktop App.
+4. When the pairing prompt for **Macro Deck YTM Synced Lyrics** appears, click **Allow** within 30 seconds. (Companion Authorization automatically toggles off afterward.)
+5. Optional: edit the tile configuration to adjust the port, sync offset, font sizes, or colors.
+
+## Configuration
+| Setting | Default | Range / Format | Description |
+| :--- | :--- | :--- | :--- |
+| **YTMDesktop Port** | `9863` | `1`–`65535` | Local Companion Server port on `127.0.0.1` (shared across active tiles). |
+| **Sync Offset (seconds)** | `0` | `-15` to `15` (step `0.25`) | Shift lyrics earlier (negative) or later (positive). |
+| **Active Lyric Size (% of tile)** | `13` | `6`–`30` | Current lyric line size relative to tile basis. |
+| **Previous / Next Line Size (% of tile)** | `8` | `4`–`24` | Surrounding lyric lines size relative to tile basis. |
+| **Active Lyric Color (hex)** | `#FF4E45` | Hex (`#RGB`, `#RRGGBB`, or `#RRGGBBAA`) | Color for the current lyric line. |
+| **Previous / Next Line Color (hex)** | `#71717A` | Hex (`#RGB`, `#RRGGBB`, or `#RRGGBBAA`) | Color for the previous and next lyric lines. |
 
 ## Output Variables
 The plugin also publishes three text variables for your own layouts and actions:
@@ -20,4 +33,7 @@ The plugin also publishes three text variables for your own layouts and actions:
 - `ytm_lyric_next`
 
 ## Privacy & Local Connection
-This plugin connects only to `127.0.0.1:9863` (your own machine's loopback address) for playback metadata and stores your pairing token locally in your OS application-data folder (`%APPDATA%\YtmSyncedLyrics\token.txt` on Windows). Track title and artist queries are sent to `lrclib.net` to retrieve synced lyrics.
+This plugin connects only to `127.0.0.1:<port>` (your own machine's loopback address, default `9863`) for playback metadata and stores your pairing token locally inside Macro Deck's plugin data directory (`MACRO_DECK_PLUGIN_DATA_DIRECTORY\token.txt`). If that directory is unavailable, the token is kept in memory for the current session only. Only track title and artist queries are sent to `https://lrclib.net/api/search` to retrieve synced lyrics.
+
+## License
+MIT — see [LICENSE](LICENSE).

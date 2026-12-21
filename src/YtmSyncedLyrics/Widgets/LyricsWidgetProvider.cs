@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using MacroDeck.Localization;
 using MacroDeck.Sdk.Ui;
@@ -40,7 +41,7 @@ public static class LyricsWidgetInfo
         {
           "type": "object",
           "properties": {
-            "offsetSeconds": { "type": "number" },
+            "offsetSeconds": { "type": "number", "minimum": -15, "maximum": 15 },
             "port": { "type": "number", "minimum": 1, "maximum": 65535 },
             "fontSize": { "type": "number", "minimum": 6, "maximum": 30 },
             "secondaryFontSize": { "type": "number", "minimum": 4, "maximum": 24 },
@@ -155,7 +156,8 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
     private readonly UiState<string> _next = new(string.Empty);
     private readonly UiView _view;
     private readonly Action<LyricsTileSession>? _onDisposed;
-    private bool _disposed;
+    private LyricWindow? _lastRendered;
+    private int _disposed;
 
     public bool IsSample { get; }
     public double OffsetSeconds { get; }
@@ -177,7 +179,7 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
 
         IsSample = UiWidgetSurface.IsSampleRequested(surface);
         var config = LyricsWidgetInfo.ParseConfig(surface);
-        OffsetSeconds = config.OffsetSeconds;
+        OffsetSeconds = PluginSettingsHelper.NormalizeOffsetSeconds(config.OffsetSeconds);
         Port = PluginSettingsHelper.NormalizePort(config.Port);
         FontSize = PluginSettingsHelper.NormalizeFontSize(config.FontSize);
         SecondaryFontSize = PluginSettingsHelper.NormalizeSecondaryFontSize(config.SecondaryFontSize);
@@ -189,12 +191,15 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
             _prev.Value = "Previous lyric line";
             _curr.Value = "Current synced lyric";
             _next.Value = "Next lyric line";
+            _lastRendered = new LyricWindow(_prev.Value, _curr.Value, _next.Value);
         }
         else if (initialWindow != null)
         {
+            string curr = string.IsNullOrWhiteSpace(initialWindow.Current) ? "♪" : initialWindow.Current;
             _prev.Value = initialWindow.Previous;
-            _curr.Value = string.IsNullOrWhiteSpace(initialWindow.Current) ? "♪" : initialWindow.Current;
+            _curr.Value = curr;
             _next.Value = initialWindow.Next;
+            _lastRendered = new LyricWindow(initialWindow.Previous, curr, initialWindow.Next);
         }
 
         var sideSize = UiSize.FromBasis(PluginSettingsHelper.ToBasis(SecondaryFontSize));
@@ -251,28 +256,33 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
 
     public void UpdateWindow(LyricWindow window)
     {
+        string curr = string.IsNullOrWhiteSpace(window.Current) ? "♪" : window.Current;
+        var normalized = new LyricWindow(window.Previous, curr, window.Next);
+
         lock (_sync)
         {
-            if (_disposed || IsSample) return;
+            if (Volatile.Read(ref _disposed) != 0 || IsSample || _lastRendered == normalized)
+                return;
 
+            _lastRendered = normalized;
             using (_view.Batch())
             {
-                _prev.Value = window.Previous;
-                _curr.Value = string.IsNullOrWhiteSpace(window.Current) ? "♪" : window.Current;
-                _next.Value = window.Next;
+                _prev.Value = normalized.Previous;
+                _curr.Value = normalized.Current;
+                _next.Value = normalized.Next;
             }
         }
     }
 
     private void OnViewChanged(object? sender, EventArgs e)
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
         Changed?.Invoke(this, e);
     }
 
     private void OnViewHandlerFaulted(object? sender, UiHandlerFaultEventArgs e)
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
         var message = e.ToString() ?? "UI handler faulted.";
         Faulted?.Invoke(this, new UiSessionFaultedEventArgs(message, new InvalidOperationException(message)));
     }
@@ -305,10 +315,11 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         lock (_sync)
         {
-            if (_disposed) return;
-            _disposed = true;
             _view.Changed -= OnViewChanged;
             _view.HandlerFaulted -= OnViewHandlerFaulted;
             _view.Dispose();
@@ -328,7 +339,7 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
 {
     private readonly object _sync = new();
     private readonly UiView _view;
-    private bool _disposed;
+    private int _disposed;
 
     public event EventHandler? Changed;
     public event EventHandler<UiSessionFaultedEventArgs>? Faulted;
@@ -336,7 +347,7 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
     public LyricsConfigSession(UiSurface surface)
     {
         var config = LyricsWidgetInfo.ParseConfig(surface);
-        var offsetSec = new UiState<double>(config.OffsetSeconds);
+        var offsetSec = new UiState<double>(PluginSettingsHelper.NormalizeOffsetSeconds(config.OffsetSeconds));
         var port = new UiState<double>(PluginSettingsHelper.NormalizePort(config.Port));
         var fontSize = new UiState<double>(PluginSettingsHelper.NormalizeFontSize(config.FontSize));
         var secondaryFontSize = new UiState<double>(PluginSettingsHelper.NormalizeSecondaryFontSize(config.SecondaryFontSize));
@@ -373,8 +384,8 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
                                 Key = "offsetSeconds",
                                 Label = "Sync Offset (seconds)",
                                 Description = "Shift lyrics earlier (negative) or later (positive).",
-                                Min = -15.0,
-                                Max = 15.0,
+                                Min = PluginSettingsHelper.MinOffsetSeconds,
+                                Max = PluginSettingsHelper.MaxOffsetSeconds,
                                 Step = 0.25,
                                 Binding = Bind.To(offsetSec)
                             },
@@ -425,13 +436,13 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
 
     private void OnViewChanged(object? sender, EventArgs e)
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
         Changed?.Invoke(this, e);
     }
 
     private void OnViewHandlerFaulted(object? sender, UiHandlerFaultEventArgs e)
     {
-        if (_disposed) return;
+        if (Volatile.Read(ref _disposed) != 0) return;
         var message = e.ToString() ?? "UI handler faulted.";
         Faulted?.Invoke(this, new UiSessionFaultedEventArgs(message, new InvalidOperationException(message)));
     }
@@ -464,10 +475,11 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         lock (_sync)
         {
-            if (_disposed) return;
-            _disposed = true;
             _view.Changed -= OnViewChanged;
             _view.HandlerFaulted -= OnViewHandlerFaulted;
             _view.Dispose();

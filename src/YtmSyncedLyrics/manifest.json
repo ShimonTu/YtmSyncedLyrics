@@ -3,7 +3,7 @@
   "manifestVersion": 1,
   "id": "io.github.shimontu.ytm-synced-lyrics",
   "name": "YTM Synced Lyrics",
-  "version": "1.0.0",
+  "version": "1.0.2",
   "description": "Displays real-time synced lyrics from YouTube Music Desktop App using LRCLIB.",
   "icon": "Assets/icon.svg",
   "repository": "https://github.com/ShimonTu/YtmSyncedLyrics",
@@ -36,5 +36,11 @@
   "license": "MIT",
   "compatibility": {
     "macroDeck": ">=3.0.0-0"
+  },
+  "ai": {
+    "interaction": false,
+    "generatedContent": false,
+    "generatedAssets": false,
+    "services": ["Gemini"]
   }
 }

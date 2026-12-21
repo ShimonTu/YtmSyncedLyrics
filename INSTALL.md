@@ -1,7 +1,7 @@
 # How to Install YTM Synced Lyrics
 
 ## Requirements
-- **Macro Deck 3** on Windows, macOS (Apple silicon), or Linux ([installation guide](https://docs.macro-deck.app/guide/installation/))
+- **Macro Deck 3** (`>=3.0.0-0`) on Windows, macOS (Apple silicon), or Linux ([installation guide](https://docs.macro-deck.app/guide/installation/))
 - **.NET 10 runtime** (the plugin is packaged as framework-dependent for `net10.0`)
 - **YouTube Music Desktop App 2.0.6 or newer** (v1 does not include the Companion Server)
 
@@ -10,7 +10,7 @@
 ## Step 1: Enable the Companion Server in YouTube Music Desktop App
 1. Open **YouTube Music Desktop App**.
 2. Go to **Settings → Integrations**.
-3. Turn on **Companion Server** (leave the port at the default `9863`).
+3. Turn on **Companion Server** (default port `9863`; if you use a custom port, set the same port in the widget's settings).
 4. Turn on **Companion Authorization** so the plugin can pair on first launch. *(YTMDesktop automatically turns authorization back off once you approve the connection.)*
 
 ---
@@ -34,7 +34,7 @@
 1. In Macro Deck 3, add the **YTM Synced Lyrics** widget tile to your deck.
 2. Start playing a track in **YouTube Music Desktop App**.
 3. When the authorization popup appears for **Macro Deck YTM Synced Lyrics**, click **Allow** within 30 seconds.
-4. *(Optional)* Open the tile settings to adjust **Sync Offset (seconds)** if lyrics run slightly ahead or behind the audio.
+4. *(Optional)* Open the tile settings to configure **YTMDesktop Port** (default `9863`, shared across active tiles), **Sync Offset (seconds)** (`-15` to `15`), **Active / Secondary Lyric Size (% of tile)**, and **Active / Inactive Lyric Color**.
 
 ---
 
@@ -47,12 +47,14 @@ The plugin also publishes three variables you can reuse in your own buttons or l
 ---
 
 ## Troubleshooting
-- **Nothing shows on the tile:** Confirm YouTube Music Desktop App is version `2.0.6` or newer, is actively playing a song, and has **Companion Server** enabled on port `9863`.
-- **No pairing popup appears:** Toggle **Companion Authorization** back on under **Settings → Integrations** in YouTube Music Desktop App, then restart Macro Deck 3 or wait for the next playback update.
+- **Tile shows "Cannot reach YTMDesktop":** Confirm YouTube Music Desktop App is version `2.0.6` or newer, is running with **Companion Server** enabled, and that the widget's **YTMDesktop Port** matches the port configured in YTMDesktop (default `9863`). The plugin retries automatically with backoff while YTMDesktop is closed.
+- **No pairing popup appears or token is rejected:** Toggle **Companion Authorization** back on under **Settings → Integrations** in YouTube Music Desktop App, start playing a track, and click **Allow** within 30 seconds.
+- **Asks to pair again after restarting Macro Deck:** Token persistence uses the `MACRO_DECK_PLUGIN_DATA_DIRECTORY` folder provided by Macro Deck 3. If that folder is unavailable or not writable, the token is kept in memory for the current session only.
+- **Tile shows "No synced lyrics found", "♪ Instrumental", or "Lyrics unavailable — retrying...":** Some tracks and instrumentals do not have synced lyrics on LRCLIB. Temporary network or rate-limit errors back off and retry automatically.
 - **Plugin won't start:** Confirm the **.NET 10 runtime** is installed on your computer.
-- **Still not loading after an update:** Uninstall any older unsigned copy with a different package ID before installing a new release.
+- **Old settings appear or update doesn't load:** Uninstall any older copy (especially if it used a different package ID), turn off **Developer Mode** when testing a packaged build, install the latest `.macroDeckPlugin`, and fully restart Macro Deck 3.
 
 ## Privacy & Network Access
-- Connects only to `127.0.0.1:9863` (your own computer's loopback address) to read playback metadata.
-- Stores your pairing token locally in your user app-data folder (`%APPDATA%\YtmSyncedLyrics\token.txt` on Windows).
-- Sends only the track title and artist query to `lrclib.net` to look up synced lyrics.
+- Connects only to `127.0.0.1:<port>` (your own computer's loopback address, default `9863`) to read playback metadata; automatic HTTP redirects are disabled.
+- Stores your pairing token locally inside Macro Deck's plugin data directory (`MACRO_DECK_PLUGIN_DATA_DIRECTORY\token.txt`) using atomic file writes (and owner-only permissions on Linux/macOS where supported). No custom folder is created outside Macro Deck's provided plugin data directory. If that directory is unavailable or not writable, the token stays in memory for the current session only.
+- Sends only track title and artist queries to `https://lrclib.net/api/search` to look up synced lyrics.

@@ -17,11 +17,13 @@ namespace YtmSyncedLyrics;
 public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider, IUiProvider, IDisposable
 {
     private const long VarWarningIntervalMs = 60_000;
+    private const double OffsetStepSeconds = 0.25;
 
     private readonly ILogger _logger;
     private readonly object _sessionsLock = new();
     private readonly object _loopLock = new();
     private readonly object _publishStateLock = new();
+    private readonly object _offsetLock = new();
     private readonly List<LyricsTileSession> _activeTileSessions = [];
     private readonly SemaphoreSlim _hostCallLock = new(1, 1);
     private readonly SemaphoreSlim _serviceLock = new(1, 1);
@@ -35,9 +37,11 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     private Task? _loopTask;
     private LyricWindow _lastWindow = new(string.Empty, "Connecting to YTMDesktop...", string.Empty);
     private LyricWindow? _pendingPublishWindow;
+    private bool _pendingOffsetPublish;
     private bool _publishRunning;
     private bool _pendingResetVars;
     private int _activePort = PluginSettingsHelper.DefaultPort;
+    private double _runtimeOffsetSeconds;
     private long _lastHostCallTick;
     private long _lastVarWarnTick;
     private bool _hasTrackWindow;
@@ -46,12 +50,40 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     public PluginIntegration(ILogger logger)
     {
         _logger = logger.ForContext<PluginIntegration>();
-        Actions = [];
+        Actions =
+        [
+            new OffsetActionDefinition(
+                id: "ytm-offset-decrease",
+                name: "Lyrics Offset -0.25s",
+                description: "Shift synced lyrics 0.25 seconds later across active tiles.",
+                execute: () => AdjustRuntimeOffset(-OffsetStepSeconds)),
+            new OffsetActionDefinition(
+                id: "ytm-offset-increase",
+                name: "Lyrics Offset +0.25s",
+                description: "Shift synced lyrics 0.25 seconds earlier across active tiles.",
+                execute: () => AdjustRuntimeOffset(OffsetStepSeconds)),
+            new OffsetActionDefinition(
+                id: "ytm-offset-reset",
+                name: "Lyrics Offset Reset",
+                description: "Reset runtime synced lyrics offset to 0.00s.",
+                execute: ResetRuntimeOffset)
+        ];
     }
 
     public IReadOnlyList<IActionDefinition> Actions { get; }
 
     public string ProviderName => "YTM Synced Lyrics";
+
+    public double RuntimeOffsetSeconds
+    {
+        get
+        {
+            lock (_offsetLock)
+            {
+                return _runtimeOffsetSeconds;
+            }
+        }
+    }
 
     public IReadOnlyList<UiSurfaceDeclaration> Surfaces { get; } =
     [
@@ -74,6 +106,33 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
     public IReadOnlyList<UiPageDeclaration> Pages { get; } = [];
 
+    public void AdjustRuntimeOffset(double deltaSeconds = OffsetStepSeconds)
+    {
+        if (!double.IsFinite(deltaSeconds))
+            return;
+
+        double updated;
+        lock (_offsetLock)
+        {
+            updated = PluginSettingsHelper.NormalizeOffsetSeconds(_runtimeOffsetSeconds + deltaSeconds);
+            _runtimeOffsetSeconds = updated;
+        }
+
+        _logger.Information("Adjusted lyrics sync offset to {Offset}.", FormatOffset(updated));
+        RefreshActiveSessionsNow();
+    }
+
+    public void ResetRuntimeOffset()
+    {
+        lock (_offsetLock)
+        {
+            _runtimeOffsetSeconds = 0.0;
+        }
+
+        _logger.Information("Reset lyrics sync offset to 0.00s.");
+        RefreshActiveSessionsNow();
+    }
+
     public Task InitializeAsync(IIntegrationContext context)
     {
         _context = context;
@@ -81,6 +140,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         {
             _pendingResetVars = true;
             _pendingPublishWindow = null;
+            _pendingOffsetPublish = false;
         }
 
         int port;
@@ -123,11 +183,11 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                 currentPort = _activePort;
             }
 
-            LyricsTileSession? tileSession = null;
-            tileSession = new LyricsTileSession(
+            var tileSession = new LyricsTileSession(
                 request.Surface,
                 initialWindow,
-                removed =>
+                initialRuntimeOffset: RuntimeOffsetSeconds,
+                onDisposed: removed =>
                 {
                     lock (_sessionsLock)
                     {
@@ -170,6 +230,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         lock (_publishStateLock)
         {
             _pendingPublishWindow = null;
+            _pendingOffsetPublish = false;
         }
 
         await StopServicesAsync();
@@ -197,6 +258,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         lock (_publishStateLock)
         {
             _pendingPublishWindow = null;
+            _pendingOffsetPublish = false;
         }
 
         CancellationTokenSource? cts;
@@ -401,6 +463,70 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         cts?.Dispose();
     }
 
+    private void RefreshActiveSessionsNow()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        double runtimeOffset = RuntimeOffsetSeconds;
+        YtmDesktopClient? client;
+        LyricsEngine? engine;
+        LyricWindow fallbackWindow;
+        bool hasTrackWindow;
+
+        lock (_loopLock)
+        {
+            client = _ytmClient;
+            engine = _lyricsEngine;
+            fallbackWindow = _lastWindow;
+            hasTrackWindow = _hasTrackWindow;
+        }
+
+        List<LyricsTileSession> sessions;
+        lock (_sessionsLock)
+        {
+            sessions = [.. _activeTileSessions];
+        }
+
+        var state = client?.GetCurrentState();
+        if (client == null || engine == null || state == null || string.IsNullOrWhiteSpace(state.Title))
+        {
+            foreach (var session in sessions)
+            {
+                double totalOffset = PluginSettingsHelper.NormalizeOffsetSeconds(session.OffsetSeconds + runtimeOffset);
+                session.UpdateWindow(fallbackWindow, totalOffset);
+            }
+
+            if (hasTrackWindow)
+                EnqueuePublishLyrics(fallbackWindow);
+            else
+                EnqueueOffsetPublish();
+
+            return;
+        }
+
+        var baseWindow = engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + runtimeOffset));
+        lock (_loopLock)
+        {
+            if (!ReferenceEquals(_ytmClient, client) || !ReferenceEquals(_lyricsEngine, engine))
+                return;
+
+            _hasTrackWindow = true;
+            _lastWindow = baseWindow;
+        }
+
+        EnqueuePublishLyrics(baseWindow);
+
+        foreach (var session in sessions)
+        {
+            double totalOffset = PluginSettingsHelper.NormalizeOffsetSeconds(session.OffsetSeconds + runtimeOffset);
+            var window = Math.Abs(session.OffsetSeconds) < 0.001
+                ? baseWindow
+                : engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + totalOffset));
+            session.UpdateWindow(window, totalOffset);
+        }
+    }
+
     private async Task SyncLoopAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
@@ -437,7 +563,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                         continue;
                     }
 
-                    var baseWindow = engine.GetWindowAt(freshState.ProgressSeconds);
+                    double runtimeOffset = RuntimeOffsetSeconds;
+                    var baseWindow = engine.GetWindowAt(Math.Max(0, freshState.ProgressSeconds + runtimeOffset));
                     bool windowChanged;
                     lock (_loopLock)
                     {
@@ -470,10 +597,11 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
                     foreach (var session in sessions)
                     {
+                        double totalOffset = PluginSettingsHelper.NormalizeOffsetSeconds(session.OffsetSeconds + runtimeOffset);
                         var window = Math.Abs(session.OffsetSeconds) < 0.001
                             ? baseWindow
-                            : engine.GetWindowAt(Math.Max(0, freshState.ProgressSeconds + session.OffsetSeconds));
-                        session.UpdateWindow(window);
+                            : engine.GetWindowAt(Math.Max(0, freshState.ProgressSeconds + totalOffset));
+                        session.UpdateWindow(window, totalOffset);
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -494,6 +622,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
     private void UpdateAllSessions(LyricWindow window)
     {
+        double runtimeOffset = RuntimeOffsetSeconds;
         List<LyricsTileSession> sessions;
         lock (_sessionsLock)
         {
@@ -502,7 +631,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
         foreach (var session in sessions)
         {
-            session.UpdateWindow(window);
+            double totalOffset = PluginSettingsHelper.NormalizeOffsetSeconds(session.OffsetSeconds + runtimeOffset);
+            session.UpdateWindow(window, totalOffset);
         }
     }
 
@@ -528,16 +658,41 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         }
     }
 
+    private void EnqueueOffsetPublish()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        bool startWorker = false;
+        lock (_publishStateLock)
+        {
+            _pendingOffsetPublish = true;
+            if (!_publishRunning)
+            {
+                _publishRunning = true;
+                startWorker = true;
+            }
+        }
+
+        if (startWorker)
+        {
+            _ = Task.Run(DrainPublishQueueAsync);
+        }
+    }
+
     private async Task DrainPublishQueueAsync()
     {
         while (true)
         {
             LyricWindow? next;
+            bool publishOffsetOnly;
             lock (_publishStateLock)
             {
                 next = _pendingPublishWindow;
+                publishOffsetOnly = _pendingOffsetPublish;
                 _pendingPublishWindow = null;
-                if (next == null || Volatile.Read(ref _disposed) != 0)
+                _pendingOffsetPublish = false;
+                if ((next == null && !publishOffsetOnly) || Volatile.Read(ref _disposed) != 0)
                 {
                     _publishRunning = false;
                     return;
@@ -557,12 +712,28 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                 lock (_publishStateLock)
                 {
                     _pendingPublishWindow = null;
+                    _pendingOffsetPublish = false;
                     _publishRunning = false;
                     return;
                 }
             }
 
-            await PublishLyricsAsync(next, ct);
+            if (next != null)
+            {
+                await PublishLyricsAsync(next, ct);
+            }
+            else if (publishOffsetOnly)
+            {
+                var context = _context;
+                if (context != null && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
+                {
+                    await SetOutputVariableIfChangedAsync(
+                        context.Variables,
+                        "ytm_lyric_offset",
+                        FormatOffset(RuntimeOffsetSeconds),
+                        ct);
+                }
+            }
         }
     }
 
@@ -575,6 +746,15 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_prev", window.Previous, ct);
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_current", window.Current, ct);
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_next", window.Next, ct);
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_offset", FormatOffset(RuntimeOffsetSeconds), ct);
+    }
+
+    private static string FormatOffset(double seconds)
+    {
+        double clamped = PluginSettingsHelper.NormalizeOffsetSeconds(seconds);
+        if (Math.Abs(clamped) < 0.005)
+            clamped = 0.0;
+        return $"{clamped:+0.00;-0.00;0.00}s";
     }
 
     private async Task SetOutputVariableIfChangedAsync(IVariableApi variables, string name, string value, CancellationToken ct)

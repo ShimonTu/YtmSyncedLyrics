@@ -150,13 +150,18 @@ public static class LyricsWidgetInfo
 
 public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposable
 {
+    private const string OffsetBadgeColor = "#52525B";
+
     private readonly object _sync = new();
     private readonly UiState<string> _prev = new(string.Empty);
     private readonly UiState<string> _curr = new("Connecting to YTMDesktop...");
     private readonly UiState<string> _next = new(string.Empty);
+    private readonly UiState<string> _offsetLabel = new("0.00s");
     private readonly UiView _view;
     private readonly Action<LyricsTileSession>? _onDisposed;
+
     private LyricWindow? _lastRendered;
+    private string _lastOffsetLabel = "0.00s";
     private int _disposed;
 
     public bool IsSample { get; }
@@ -174,6 +179,15 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
         UiSurface surface,
         LyricWindow? initialWindow,
         Action<LyricsTileSession>? onDisposed = null)
+        : this(surface, initialWindow, initialRuntimeOffset: 0.0, onDisposed: onDisposed)
+    {
+    }
+
+    public LyricsTileSession(
+        UiSurface surface,
+        LyricWindow? initialWindow,
+        double initialRuntimeOffset,
+        Action<LyricsTileSession>? onDisposed = null)
     {
         _onDisposed = onDisposed;
 
@@ -185,6 +199,10 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
         SecondaryFontSize = PluginSettingsHelper.NormalizeSecondaryFontSize(config.SecondaryFontSize);
         ActiveColor = PluginSettingsHelper.NormalizeHexColor(config.ActiveColor, PluginSettingsHelper.DefaultActiveColor);
         InactiveColor = PluginSettingsHelper.NormalizeHexColor(config.InactiveColor, PluginSettingsHelper.DefaultInactiveColor);
+
+        double startOffset = PluginSettingsHelper.NormalizeOffsetSeconds(OffsetSeconds + initialRuntimeOffset);
+        _lastOffsetLabel = FormatOffset(startOffset);
+        _offsetLabel.Value = _lastOffsetLabel;
 
         if (IsSample)
         {
@@ -204,6 +222,7 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
 
         var sideSize = UiSize.FromBasis(PluginSettingsHelper.ToBasis(SecondaryFontSize));
         var activeSize = UiSize.FromBasis(PluginSettingsHelper.ToBasis(FontSize));
+        var badgeSize = UiSize.FromBasis(Math.Clamp(PluginSettingsHelper.ToBasis(SecondaryFontSize) * 0.45, 0.025, 0.048));
 
         var root = new UiStack
         {
@@ -211,7 +230,7 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
             Direction = UiComponentDirections.Vertical,
             Justify = UiComponentJustify.Center,
             Align = UiComponentAlignments.Center,
-            Gap = UiSize.FromBasis(0.04),
+            Gap = UiSize.FromBasis(0.03),
             Padding = UiWidgetSafeArea.For(surface),
             Children =
             [
@@ -245,6 +264,16 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
                     Align = UiComponentAlignments.Center,
                     MaxLines = 1,
                     Wrap = false
+                },
+                new UiTextRun
+                {
+                    Key = "offset-badge",
+                    Text = UiText.From(() => _offsetLabel.Value),
+                    Size = badgeSize,
+                    Color = OffsetBadgeColor,
+                    Align = UiComponentAlignments.Center,
+                    MaxLines = 1,
+                    Wrap = false
                 }
             ]
         };
@@ -254,24 +283,49 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
         _view.HandlerFaulted += OnViewHandlerFaulted;
     }
 
-    public void UpdateWindow(LyricWindow window)
+    public void UpdateWindow(LyricWindow window, double? totalOffsetSeconds = null)
     {
         string curr = string.IsNullOrWhiteSpace(window.Current) ? "♪" : window.Current;
         var normalized = new LyricWindow(window.Previous, curr, window.Next);
+        string? newLabel = totalOffsetSeconds.HasValue
+            ? FormatOffset(totalOffsetSeconds.Value)
+            : null;
 
         lock (_sync)
         {
-            if (Volatile.Read(ref _disposed) != 0 || IsSample || _lastRendered == normalized)
+            if (Volatile.Read(ref _disposed) != 0 || IsSample)
                 return;
 
-            _lastRendered = normalized;
+            bool windowChanged = _lastRendered != normalized;
+            bool labelChanged = newLabel != null && !string.Equals(_lastOffsetLabel, newLabel, StringComparison.Ordinal);
+            if (!windowChanged && !labelChanged)
+                return;
+
             using (_view.Batch())
             {
-                _prev.Value = normalized.Previous;
-                _curr.Value = normalized.Current;
-                _next.Value = normalized.Next;
+                if (windowChanged)
+                {
+                    _lastRendered = normalized;
+                    _prev.Value = normalized.Previous;
+                    _curr.Value = normalized.Current;
+                    _next.Value = normalized.Next;
+                }
+
+                if (labelChanged && newLabel != null)
+                {
+                    _lastOffsetLabel = newLabel;
+                    _offsetLabel.Value = newLabel;
+                }
             }
         }
+    }
+
+    private static string FormatOffset(double seconds)
+    {
+        double clamped = PluginSettingsHelper.NormalizeOffsetSeconds(seconds);
+        if (Math.Abs(clamped) < 0.005)
+            clamped = 0.0;
+        return $"{clamped:+0.00;-0.00;0.00}s";
     }
 
     private void OnViewChanged(object? sender, EventArgs e)
@@ -305,6 +359,9 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
 
     public void Dispatch(UiEvent uiEvent)
     {
+        if (uiEvent is null)
+            return;
+
         lock (_sync)
         {
             _view.Dispatch(uiEvent);
@@ -383,7 +440,7 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
                             {
                                 Key = "offsetSeconds",
                                 Label = "Sync Offset (seconds)",
-                                Description = "Shift lyrics earlier (negative) or later (positive).",
+                                Description = "Shift lyrics later (negative) or earlier (positive).",
                                 Min = PluginSettingsHelper.MinOffsetSeconds,
                                 Max = PluginSettingsHelper.MaxOffsetSeconds,
                                 Step = 0.25,
@@ -465,6 +522,9 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
 
     public void Dispatch(UiEvent uiEvent)
     {
+        if (uiEvent is null)
+            return;
+
         lock (_sync)
         {
             _view.Dispatch(uiEvent);

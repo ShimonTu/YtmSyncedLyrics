@@ -38,11 +38,22 @@
 
 ---
 
+## Step 4: (Optional) Add Live Offset Buttons
+Add deck buttons and assign these actions under **YTM Synced Lyrics** to adjust sync on the fly:
+- **Lyrics Offset -0.25s** — shift synced lyrics 0.25 seconds later across active tiles.
+- **Lyrics Offset +0.25s** — shift synced lyrics 0.25 seconds earlier across active tiles.
+- **Lyrics Offset Reset** — reset the shared runtime offset to `0.00s` (any per-tile **Sync Offset** set in widget configuration remains applied on top).
+
+Combined offsets stay clamped between `-15.00s` and `+15.00s`. You can set a button label to `{ytm_lyric_offset}` to display the live shared runtime offset.
+
+---
+
 ## Output Variables
-The plugin also publishes three variables you can reuse in your own buttons or layouts:
+The plugin also publishes four variables you can reuse in your own buttons or layouts:
 - `ytm_lyric_prev`
 - `ytm_lyric_current`
 - `ytm_lyric_next`
+- `ytm_lyric_offset`
 
 ---
 

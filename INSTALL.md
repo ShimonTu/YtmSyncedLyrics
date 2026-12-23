@@ -68,4 +68,4 @@ The plugin also publishes four variables you can reuse in your own buttons or la
 ## Privacy & Network Access
 - Connects only to `127.0.0.1:<port>` (your own computer's loopback address, default `9863`) to read playback metadata; automatic HTTP redirects are disabled.
 - Stores your pairing token locally inside Macro Deck's plugin data directory (`MACRO_DECK_PLUGIN_DATA_DIRECTORY\token.txt`) using atomic file writes (and owner-only permissions on Linux/macOS where supported). No custom folder is created outside Macro Deck's provided plugin data directory. If that directory is unavailable or not writable, the token stays in memory for the current session only.
-- Sends only track title and artist queries to `https://lrclib.net/api/search` to look up synced lyrics.
+- Track title, artist, and (when available) album and duration are sent only to `https://lrclib.net` (`/api/get` and `/api/search`) to retrieve synced lyrics.

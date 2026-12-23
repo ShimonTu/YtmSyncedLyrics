@@ -45,7 +45,7 @@ The plugin also publishes four text variables for your own layouts and actions:
 - `ytm_lyric_offset`
 
 ## Privacy & Local Connection
-This plugin connects only to `127.0.0.1:<port>` (your own machine's loopback address, default `9863`) for playback metadata and stores your pairing token locally inside Macro Deck's plugin data directory (`MACRO_DECK_PLUGIN_DATA_DIRECTORY\token.txt`). If that directory is unavailable, the token is kept in memory for the current session only. Only track title and artist queries are sent to `https://lrclib.net/api/search` to retrieve synced lyrics.
+This plugin connects only to `127.0.0.1:<port>` (your own machine's loopback address, default `9863`) for playback metadata and stores your pairing token locally inside Macro Deck's plugin data directory (`MACRO_DECK_PLUGIN_DATA_DIRECTORY\token.txt`). If that directory is unavailable, the token is kept in memory for the current session only. Track title, artist, and (when available) album and duration are sent only to `https://lrclib.net` (`/api/get` and `/api/search`) to retrieve synced lyrics.
 
 ## License
 MIT — see [LICENSE](LICENSE).

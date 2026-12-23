@@ -17,7 +17,8 @@ public sealed record YtmPlaybackState(
     string Artist,
     double ProgressSeconds,
     bool IsPlaying,
-    double? DurationSeconds = null
+    double? DurationSeconds = null,
+    string? Album = null
 );
 
 public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
@@ -675,6 +676,7 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
         string videoId = string.Empty;
         string title = string.Empty;
         string author = string.Empty;
+        string album = string.Empty;
         double? durationSeconds = null;
 
         if (state.TryGetProperty("video", out var video) && video.ValueKind == JsonValueKind.Object)
@@ -687,6 +689,9 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
 
             if (video.TryGetProperty("author", out var authorProp) && authorProp.ValueKind == JsonValueKind.String)
                 author = authorProp.GetString() ?? string.Empty;
+
+            if (video.TryGetProperty("album", out var albumProp) && albumProp.ValueKind == JsonValueKind.String)
+                album = albumProp.GetString() ?? string.Empty;
 
             if (video.TryGetProperty("durationSeconds", out var durProp) &&
                 durProp.ValueKind == JsonValueKind.Number &&
@@ -719,6 +724,7 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
             }
         }
 
+        string? normalizedAlbum = string.IsNullOrWhiteSpace(album) ? null : album.Trim();
         bool trackChanged;
         lock (_stateLock)
         {
@@ -727,14 +733,15 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
                            !string.Equals(_latestState.Title, title, StringComparison.Ordinal) ||
                            !string.Equals(_latestState.Artist, author, StringComparison.Ordinal);
 
-            _latestState = new YtmPlaybackState(videoId, title, author, progress, isPlaying, durationSeconds);
+            _latestState = new YtmPlaybackState(videoId, title, author, progress, isPlaying, durationSeconds, normalizedAlbum);
             _lastProgressSeconds = progress;
             _lastProgressTick = Environment.TickCount64;
         }
 
         if (trackChanged && !string.IsNullOrWhiteSpace(title))
         {
-            _logInfo?.Invoke($"Now playing: '{title}' by '{author}' ({progress:0.0}s, playing={isPlaying})");
+            string albumSuffix = normalizedAlbum == null ? string.Empty : $", album='{normalizedAlbum}'";
+            _logInfo?.Invoke($"Now playing: '{title}' by '{author}'{albumSuffix} ({progress:0.0}s, playing={isPlaying})");
         }
     }
 

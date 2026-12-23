@@ -552,7 +552,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                     if (state == null || string.IsNullOrWhiteSpace(state.Title))
                         continue;
 
-                    await engine.LoadTrackAsync(state.Title, state.Artist, state.DurationSeconds, ct);
+                    await engine.LoadTrackAsync(state.Title, state.Artist, state.DurationSeconds, state.Album, ct);
 
                     // Re-read playback position after awaiting LRCLIB so timing is current
                     var freshState = client.GetCurrentState();

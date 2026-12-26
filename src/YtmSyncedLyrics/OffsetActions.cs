@@ -8,17 +8,19 @@ namespace YtmSyncedLyrics;
 
 public sealed class OffsetActionDefinition : IActionDefinition
 {
-    private readonly Action _execute;
+    private readonly IActionExecutor _executor;
 
     public OffsetActionDefinition(string id, string name, string description, Action execute)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(description);
         ArgumentNullException.ThrowIfNull(execute);
 
         Id = id;
         Name = LocalizedText.FromLiteral(name);
         Description = LocalizedText.FromLiteral(description);
-        _execute = execute;
+        _executor = new CallbackActionExecutor(execute);
     }
 
     public string Id { get; }
@@ -29,7 +31,7 @@ public sealed class OffsetActionDefinition : IActionDefinition
 
     public IReadOnlyList<ActionParameter> Parameters => [];
 
-    public IActionExecutor CreateExecutor() => new CallbackActionExecutor(_execute);
+    public IActionExecutor CreateExecutor() => _executor;
 
     private sealed class CallbackActionExecutor(Action execute) : IActionExecutor
     {

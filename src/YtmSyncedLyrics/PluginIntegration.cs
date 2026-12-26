@@ -18,6 +18,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 {
     private const long VarWarningIntervalMs = 60_000;
     private const double OffsetStepSeconds = 0.25;
+    private const int TrackSwitchDebounceMs = 350;
 
     private readonly ILogger _logger;
     private readonly object _sessionsLock = new();
@@ -29,6 +30,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     private readonly SemaphoreSlim _serviceLock = new(1, 1);
     private readonly Dictionary<string, Guid> _outputVarIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _lastPublishedValues = new(StringComparer.Ordinal);
+    private readonly TrackLoadCoordinator _coordinator;
 
     private IIntegrationContext? _context;
     private YtmDesktopClient? _ytmClient;
@@ -50,6 +52,12 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     public PluginIntegration(ILogger logger)
     {
         _logger = logger.ForContext<PluginIntegration>();
+        _coordinator = new TrackLoadCoordinator(
+            debounceMs: TrackSwitchDebounceMs,
+            onShowLoading: ShowLoadingWindow,
+            onTrackReady: RefreshActiveSessionsNow,
+            onUnexpectedError: ex => _logger.Warning(ex, "Unexpected error while loading lyrics."));
+
         Actions =
         [
             new OffsetActionDefinition(
@@ -261,6 +269,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             _pendingOffsetPublish = false;
         }
 
+        _coordinator.Dispose();
+
         CancellationTokenSource? cts;
         YtmDesktopClient? client;
         LyricsEngine? engine;
@@ -311,7 +321,10 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                 if (shouldBroadcast)
                 {
                     if (forceShow)
+                    {
                         _hasTrackWindow = false;
+                        _coordinator.CancelAndReset();
+                    }
 
                     _lastWindow = statusWindow;
                 }
@@ -367,6 +380,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             }
             else if (connectingWindow != null)
             {
+                _coordinator.CancelAndReset();
                 _logger.Information("Switched YTMDesktop Companion API port to 127.0.0.1:{Port}.", port);
 
                 LyricWindow? windowToPush;
@@ -420,6 +434,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             _ytmClient = CreateYtmClient(_activePort);
             _ytmClient.Start();
 
+            _coordinator.CancelAndReset();
+
             _loopCts?.Dispose();
             _loopCts = new CancellationTokenSource();
             var ct = _loopCts.Token;
@@ -451,6 +467,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
         }
 
+        await _coordinator.StopAsync();
+
         if (task != null)
         {
             try { await task.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* ignored */ }
@@ -461,6 +479,22 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
         engine?.Dispose();
         cts?.Dispose();
+    }
+
+    private void ShowLoadingWindow()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return;
+
+        var loadingWindow = new LyricWindow(string.Empty, "Loading lyrics...", string.Empty);
+        lock (_loopLock)
+        {
+            _hasTrackWindow = true;
+            _lastWindow = loadingWindow;
+        }
+
+        UpdateAllSessions(loadingWindow);
+        EnqueuePublishLyrics(loadingWindow);
     }
 
     private void RefreshActiveSessionsNow()
@@ -489,7 +523,11 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         }
 
         var state = client?.GetCurrentState();
-        if (client == null || engine == null || state == null || string.IsNullOrWhiteSpace(state.Title))
+        if (client == null ||
+            engine == null ||
+            state == null ||
+            string.IsNullOrWhiteSpace(state.Title) ||
+            !_coordinator.IsTrackReady(state, engine))
         {
             foreach (var session in sessions)
             {
@@ -506,13 +544,21 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         }
 
         var baseWindow = engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + runtimeOffset));
+        bool windowChanged;
         lock (_loopLock)
         {
             if (!ReferenceEquals(_ytmClient, client) || !ReferenceEquals(_lyricsEngine, engine))
                 return;
 
+            windowChanged = !_hasTrackWindow || baseWindow != _lastWindow;
             _hasTrackWindow = true;
             _lastWindow = baseWindow;
+        }
+
+        if (windowChanged)
+        {
+            _logger.Information("Lyrics => [{Prev}] | [{Curr}] | [{Next}]",
+                baseWindow.Previous, baseWindow.Current, baseWindow.Next);
         }
 
         EnqueuePublishLyrics(baseWindow);
@@ -552,19 +598,14 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                     if (state == null || string.IsNullOrWhiteSpace(state.Title))
                         continue;
 
-                    await engine.LoadTrackAsync(state.Title, state.Artist, state.DurationSeconds, state.Album, ct);
+                    // Non-blocking: schedules debounced/cancellable LRCLIB load on background task if needed
+                    _coordinator.ObserveState(state, engine, ct);
 
-                    // Re-read playback position after awaiting LRCLIB so timing is current
-                    var freshState = client.GetCurrentState();
-                    if (freshState == null ||
-                        !string.Equals(freshState.Title, state.Title, StringComparison.Ordinal) ||
-                        !string.Equals(freshState.Artist, state.Artist, StringComparison.Ordinal))
-                    {
+                    if (!_coordinator.IsTrackReady(state, engine))
                         continue;
-                    }
 
                     double runtimeOffset = RuntimeOffsetSeconds;
-                    var baseWindow = engine.GetWindowAt(Math.Max(0, freshState.ProgressSeconds + runtimeOffset));
+                    var baseWindow = engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + runtimeOffset));
                     bool windowChanged;
                     lock (_loopLock)
                     {
@@ -600,7 +641,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                         double totalOffset = PluginSettingsHelper.NormalizeOffsetSeconds(session.OffsetSeconds + runtimeOffset);
                         var window = Math.Abs(session.OffsetSeconds) < 0.001
                             ? baseWindow
-                            : engine.GetWindowAt(Math.Max(0, freshState.ProgressSeconds + totalOffset));
+                            : engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + totalOffset));
                         session.UpdateWindow(window, totalOffset);
                     }
                 }
@@ -743,8 +784,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         if (context == null || Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
             return;
 
-        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_prev", window.Previous, ct);
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_current", window.Current, ct);
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_prev", window.Previous, ct);
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_next", window.Next, ct);
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_offset", FormatOffset(RuntimeOffsetSeconds), ct);
     }
@@ -826,6 +867,379 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             {
                 try { _hostCallLock.Release(); } catch (ObjectDisposedException) { }
             }
+        }
+    }
+
+    private sealed class TrackLoadCoordinator(
+        int debounceMs,
+        Action onShowLoading,
+        Action onTrackReady,
+        Action<Exception> onUnexpectedError) : IDisposable
+    {
+        private const long UnexpectedErrorCooldownMs = 15_000;
+
+        private readonly object _lock = new();
+        private readonly SemaphoreSlim _engineLoadLock = new(1, 1);
+
+        private CancellationTokenSource? _activeCts;
+        private Task? _activeTask;
+        private LyricsEngine? _activeEngine;
+        private string _activeTrackId = string.Empty;
+        private double? _activeDuration;
+        private bool _hadAlbum;
+        private bool _hadDuration;
+        private long _generation;
+        private long _loadedGeneration = -1;
+        private bool _isLoading;
+        private bool _lastAttemptWasRateLimited;
+        private long _nextFallbackRetryTick;
+        private int _inFlightCount;
+        private bool _disposed;
+
+        public void ObserveState(YtmPlaybackState state, LyricsEngine engine, CancellationToken shutdownCt)
+        {
+            string trackId = BuildTrackIdentity(state);
+            if (trackId.Length == 0)
+                return;
+
+            double? duration = state.DurationSeconds is > 1.0 && double.IsFinite(state.DurationSeconds.Value)
+                ? state.DurationSeconds
+                : null;
+            bool hasAlbum = !string.IsNullOrWhiteSpace(state.Album);
+            bool hasDuration = duration.HasValue;
+
+            // Inspect engine state outside _lock to keep lock ordering flat
+            bool isCached = engine.IsTrackCached(state.Title, state.Artist, duration, state.Album);
+            bool isRateLimited = engine.IsRateLimited(out _);
+
+            bool shouldStartLoad = false;
+            bool isNewTrack = false;
+            bool skipDebounce = false;
+            long generation = 0;
+            double? effectiveDuration = duration;
+            CancellationTokenSource? oldCts = null;
+            CancellationTokenSource? newCts = null;
+
+            lock (_lock)
+            {
+                if (_disposed)
+                    return;
+
+                bool sameEngine = ReferenceEquals(_activeEngine, engine);
+                bool sameTrack = sameEngine &&
+                                 string.Equals(_activeTrackId, trackId, StringComparison.Ordinal) &&
+                                 AreDurationsCompatible(_activeDuration, duration);
+
+                if (!sameTrack)
+                {
+                    isNewTrack = true;
+                    shouldStartLoad = true;
+                    skipDebounce = isCached || isRateLimited;
+                    oldCts = _activeCts;
+                    _activeCts = newCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt);
+                    _activeEngine = engine;
+                    _activeTrackId = trackId;
+                    _activeDuration = duration;
+                    _hadAlbum = hasAlbum;
+                    _hadDuration = hasDuration;
+                    _generation++;
+                    generation = _generation;
+                    _loadedGeneration = -1;
+                    _isLoading = true;
+                    _lastAttemptWasRateLimited = false;
+                    _nextFallbackRetryTick = 0;
+                    _inFlightCount++;
+                }
+                else
+                {
+                    bool metadataEnriched = (!_hadAlbum && hasAlbum) || (!_hadDuration && hasDuration);
+                    bool metadataRegressed = (_hadDuration && !hasDuration) || (_hadAlbum && !hasAlbum);
+                    _hadAlbum |= hasAlbum;
+                    _hadDuration |= hasDuration;
+                    _activeDuration ??= duration;
+                    effectiveDuration = duration ?? _activeDuration;
+
+                    bool ready = _loadedGeneration == _generation;
+                    bool cooldownCleared = _lastAttemptWasRateLimited && !isRateLimited;
+                    bool errorRetryDue = Environment.TickCount64 >= _nextFallbackRetryTick;
+
+                    bool shouldRetry = !_isLoading && ready && !isCached && !metadataRegressed && errorRetryDue &&
+                                       (metadataEnriched || cooldownCleared || (!_lastAttemptWasRateLimited && !isRateLimited));
+
+                    if (shouldRetry)
+                    {
+                        shouldStartLoad = true;
+                        skipDebounce = isCached || isRateLimited || metadataEnriched;
+                        oldCts = _activeCts;
+                        _activeCts = newCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt);
+                        _generation++;
+                        generation = _generation;
+                        _isLoading = true;
+                        _lastAttemptWasRateLimited = false;
+                        _nextFallbackRetryTick = 0;
+                        _inFlightCount++;
+                    }
+                }
+            }
+
+            if (!shouldStartLoad || newCts == null)
+                return;
+
+            CancelQuietly(oldCts);
+
+            if (isNewTrack && !isCached && !isRateLimited)
+                onShowLoading();
+
+            int delayMs = skipDebounce ? 0 : Math.Max(0, debounceMs);
+            var snapshot = new YtmPlaybackState(
+                state.VideoId,
+                state.Title,
+                state.Artist,
+                state.ProgressSeconds,
+                state.IsPlaying,
+                effectiveDuration,
+                state.Album);
+
+            CancellationTokenSource ctsForTask = newCts;
+            Task loadTask;
+            try
+            {
+                loadTask = Task.Run(
+                    () => RunLoadAsync(engine, snapshot, generation, delayMs, ctsForTask.Token),
+                    shutdownCt);
+            }
+            catch (ObjectDisposedException)
+            {
+                lock (_lock)
+                {
+                    if (ReferenceEquals(_activeCts, ctsForTask))
+                        _activeCts = null;
+                    if (_generation == generation)
+                        _isLoading = false;
+                }
+
+                CancelQuietly(ctsForTask);
+                ctsForTask.Dispose();
+                ReleaseInFlight();
+                return;
+            }
+
+            _ = loadTask.ContinueWith(
+                _ =>
+                {
+                    lock (_lock)
+                    {
+                        if (ReferenceEquals(_activeCts, ctsForTask))
+                            _activeCts = null;
+                        if (_generation == generation)
+                            _isLoading = false;
+                    }
+
+                    ctsForTask.Dispose();
+                    ReleaseInFlight();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+
+            lock (_lock)
+            {
+                if (_generation == generation && !_disposed)
+                    _activeTask = loadTask;
+            }
+        }
+
+        public bool IsTrackReady(YtmPlaybackState state, LyricsEngine engine)
+        {
+            string trackId = BuildTrackIdentity(state);
+            double? duration = state.DurationSeconds is > 1.0 && double.IsFinite(state.DurationSeconds.Value)
+                ? state.DurationSeconds
+                : null;
+
+            lock (_lock)
+            {
+                return ReferenceEquals(_activeEngine, engine) &&
+                       _loadedGeneration == _generation &&
+                       string.Equals(_activeTrackId, trackId, StringComparison.Ordinal) &&
+                       AreDurationsCompatible(_activeDuration, duration);
+            }
+        }
+
+        public void CancelAndReset()
+        {
+            CancellationTokenSource? cts;
+            lock (_lock)
+            {
+                cts = _activeCts;
+                _activeCts = null;
+                _activeEngine = null;
+                _activeTrackId = string.Empty;
+                _activeDuration = null;
+                _hadAlbum = false;
+                _hadDuration = false;
+                _generation++;
+                _loadedGeneration = -1;
+                _isLoading = false;
+                _lastAttemptWasRateLimited = false;
+                _nextFallbackRetryTick = 0;
+            }
+
+            CancelQuietly(cts);
+        }
+
+        public async Task StopAsync()
+        {
+            Task? task;
+            lock (_lock)
+            {
+                task = _activeTask;
+                _activeTask = null;
+            }
+
+            CancelAndReset();
+
+            if (task != null)
+            {
+                try { await task.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* ignored */ }
+            }
+        }
+
+        public void Dispose()
+        {
+            CancellationTokenSource? cts;
+            bool shouldDisposeLock;
+            lock (_lock)
+            {
+                if (_disposed)
+                    return;
+
+                _disposed = true;
+                cts = _activeCts;
+                _activeCts = null;
+                _activeTask = null;
+                _activeEngine = null;
+                _activeTrackId = string.Empty;
+                _activeDuration = null;
+                _hadAlbum = false;
+                _hadDuration = false;
+                _generation++;
+                _loadedGeneration = -1;
+                _isLoading = false;
+                _lastAttemptWasRateLimited = false;
+                _nextFallbackRetryTick = 0;
+                shouldDisposeLock = _inFlightCount == 0;
+            }
+
+            CancelQuietly(cts);
+
+            if (shouldDisposeLock)
+                _engineLoadLock.Dispose();
+        }
+
+        private void ReleaseInFlight()
+        {
+            bool shouldDisposeLock;
+            lock (_lock)
+            {
+                _inFlightCount--;
+                shouldDisposeLock = _disposed && _inFlightCount == 0;
+            }
+
+            if (shouldDisposeLock)
+                _engineLoadLock.Dispose();
+        }
+
+        private async Task RunLoadAsync(
+            LyricsEngine engine,
+            YtmPlaybackState state,
+            long generation,
+            int delayMs,
+            CancellationToken ct)
+        {
+            bool acquired = false;
+            bool becameReady = false;
+
+            try
+            {
+                if (delayMs > 0)
+                    await Task.Delay(delayMs, ct);
+
+                await _engineLoadLock.WaitAsync(ct);
+                acquired = true;
+
+                lock (_lock)
+                {
+                    if (_generation != generation)
+                        return;
+                }
+
+                await engine.LoadTrackAsync(state.Title, state.Artist, state.DurationSeconds, state.Album, ct);
+
+                bool rateLimitedAfter = engine.IsRateLimited(out _);
+                lock (_lock)
+                {
+                    if (_generation == generation)
+                    {
+                        _loadedGeneration = generation;
+                        _isLoading = false;
+                        _lastAttemptWasRateLimited = rateLimitedAfter;
+                        becameReady = true;
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // Superseded by track change, port switch, or shutdown
+            }
+            catch (Exception ex)
+            {
+                onUnexpectedError(ex);
+                lock (_lock)
+                {
+                    if (_generation == generation)
+                    {
+                        _isLoading = false;
+                        _nextFallbackRetryTick = Environment.TickCount64 + UnexpectedErrorCooldownMs;
+                    }
+                }
+            }
+            finally
+            {
+                if (acquired)
+                    _engineLoadLock.Release();
+
+                lock (_lock)
+                {
+                    if (_generation == generation)
+                        _isLoading = false;
+                }
+            }
+
+            if (becameReady)
+                onTrackReady();
+        }
+
+        private static string BuildTrackIdentity(YtmPlaybackState state)
+        {
+            string normTitle = LyricMatcher.Normalize(state.Title);
+            if (normTitle.Length == 0)
+                return string.Empty;
+
+            string normArtist = LyricMatcher.Normalize(state.Artist);
+            string videoId = (state.VideoId ?? string.Empty).Trim();
+            return $"{videoId}|{normArtist}|{normTitle}";
+        }
+
+        private static bool AreDurationsCompatible(double? a, double? b)
+            => !a.HasValue || !b.HasValue || Math.Abs(a.Value - b.Value) <= LyricsEngine.DurationCacheToleranceSeconds;
+
+        private static void CancelQuietly(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+                return;
+
+            try { cts.Cancel(); } catch (ObjectDisposedException) { }
+            // Disposal happens in loadTask.ContinueWith after RunLoadAsync has unwound
         }
     }
 }

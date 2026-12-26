@@ -642,7 +642,8 @@ public sealed class YtmDesktopClient : IAsyncDisposable, IDisposable
                     return SessionOutcome.Failed;
             }
 
-            await DelaySafeAsync(TimeSpan.FromSeconds(6), ct);
+            if (attempt < 2)
+                await DelaySafeAsync(TimeSpan.FromSeconds(6), ct);
         }
 
         return anySuccess ? SessionOutcome.Succeeded : SessionOutcome.Failed;

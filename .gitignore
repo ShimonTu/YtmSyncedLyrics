@@ -1,6 +1,8 @@
 bin/
 obj/
 artifacts/
+.macrodeck-dev-state/
+token.txt
 run.log
 *.macroDeckPlugin
 .vs/

@@ -16,19 +16,112 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="Actions.LogMessage.Name" xml:space="preserve">
-    <value>Write log message</value>
+  <data name="Actions.OffsetDecrease.Name" xml:space="preserve">
+    <value>Lyrics Offset -0.25s</value>
   </data>
-  <data name="Actions.LogMessage.Description" xml:space="preserve">
-    <value>Writes a message to the Macro Deck log.</value>
+  <data name="Actions.OffsetDecrease.Description" xml:space="preserve">
+    <value>Shift synced lyrics 0.25 seconds later across active tiles.</value>
   </data>
-  <data name="Actions.LogMessage.Message.Label" xml:space="preserve">
-    <value>Message</value>
+  <data name="Actions.OffsetIncrease.Name" xml:space="preserve">
+    <value>Lyrics Offset +0.25s</value>
   </data>
-  <data name="Actions.LogMessage.Message.Description" xml:space="preserve">
-    <value>The text to write to the log.</value>
+  <data name="Actions.OffsetIncrease.Description" xml:space="preserve">
+    <value>Shift synced lyrics 0.25 seconds earlier across active tiles.</value>
   </data>
-  <data name="Actions.LogMessage.Message.Placeholder" xml:space="preserve">
-    <value>Hello from my plugin</value>
+  <data name="Actions.OffsetReset.Name" xml:space="preserve">
+    <value>Lyrics Offset Reset</value>
+  </data>
+  <data name="Actions.OffsetReset.Description" xml:space="preserve">
+    <value>Reset runtime synced lyrics offset to 0.00s.</value>
+  </data>
+  <data name="Actions.NextMatch.Name" xml:space="preserve">
+    <value>Lyrics: Next Match</value>
+  </data>
+  <data name="Actions.NextMatch.Description" xml:space="preserve">
+    <value>Switch to the next alternate lyric match for the current track.</value>
+  </data>
+  <data name="Actions.ScrollUp.Name" xml:space="preserve">
+    <value>Lyrics: Scroll Up</value>
+  </data>
+  <data name="Actions.ScrollUp.Description" xml:space="preserve">
+    <value>Scroll unsynced (plain) lyrics up by one line.</value>
+  </data>
+  <data name="Actions.ScrollDown.Name" xml:space="preserve">
+    <value>Lyrics: Scroll Down</value>
+  </data>
+  <data name="Actions.ScrollDown.Description" xml:space="preserve">
+    <value>Scroll unsynced (plain) lyrics down by one line.</value>
+  </data>
+  <data name="Widgets.LyricsTile.Name" xml:space="preserve">
+    <value>YTM Synced Lyrics</value>
+  </data>
+  <data name="Widgets.LyricsTile.Description" xml:space="preserve">
+    <value>Connects directly to YouTube Music Desktop App (configurable port, default 9863) and shows synced lyrics from LRCLIB.</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.Port.Label" xml:space="preserve">
+    <value>YTMDesktop Port</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.Port.Description" xml:space="preserve">
+    <value>Local Companion Server port on 127.0.0.1 (default: 9863).</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.OffsetSeconds.Label" xml:space="preserve">
+    <value>Sync Offset (seconds)</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.OffsetSeconds.Description" xml:space="preserve">
+    <value>Shift lyrics later (negative) or earlier (positive).</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.FontSize.Label" xml:space="preserve">
+    <value>Active Lyric Size (% of tile)</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.FontSize.Description" xml:space="preserve">
+    <value>Current line size relative to tile basis (default: 13).</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.SecondaryFontSize.Label" xml:space="preserve">
+    <value>Previous / Next Line Size (% of tile)</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.SecondaryFontSize.Description" xml:space="preserve">
+    <value>Side lines size relative to tile basis (default: 8).</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.ActiveColor.Label" xml:space="preserve">
+    <value>Active Lyric Color (hex)</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.ActiveColor.Description" xml:space="preserve">
+    <value>Hex color for the current line (e.g. #FF4E45).</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.InactiveColor.Label" xml:space="preserve">
+    <value>Previous / Next Line Color (hex)</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.InactiveColor.Description" xml:space="preserve">
+    <value>Hex color for surrounding lines (e.g. #71717A).</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.CompactMode.Label" xml:space="preserve">
+    <value>Compact Mode (Current Line Only)</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.CompactMode.Description" xml:space="preserve">
+    <value>Hide previous and next lines to maximize space on small 1x1 deck keys.</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.ShowOffsetBadge.Label" xml:space="preserve">
+    <value>Show Offset / Match Badge</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.ShowOffsetBadge.Description" xml:space="preserve">
+    <value>Display the sync offset or alternate match indicator at the bottom of the tile.</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.ShowPlainLyrics.Label" xml:space="preserve">
+    <value>Show Plain Lyrics Fallback</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.ShowPlainLyrics.Description" xml:space="preserve">
+    <value>Show unsynced plain lyrics (and unindexed cover fallbacks) when no synced lyrics are available.</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.AutoScrollPlainLyrics.Label" xml:space="preserve">
+    <value>Auto-Scroll Plain Lyrics</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.AutoScrollPlainLyrics.Description" xml:space="preserve">
+    <value>Estimate line pacing for unsynced plain lyrics and cover fallbacks (you can still nudge with Scroll Up/Down).</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.LocalLyricsFolder.Label" xml:space="preserve">
+    <value>Local .lrc Override Folder</value>
+  </data>
+  <data name="Widgets.LyricsTile.Config.LocalLyricsFolder.Unavailable" xml:space="preserve">
+    <value>Local .lrc override folder is available once Macro Deck provides a plugin data directory.</value>
   </data>
 </root>

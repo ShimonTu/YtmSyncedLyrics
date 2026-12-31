@@ -1,14 +1,37 @@
 using MacroDeck.Plugin.Hosting;
 using MacroDeck.Plugin.Serilog;
+using Microsoft.Extensions.DependencyInjection;
 using YtmSyncedLyrics;
+using YtmSyncedLyrics.Services;
 
 // Identity, description and icon are not set here: they come from manifest.json at the content root.
 // Strings is generated from Localization/*.resx, so UseLocalization is what makes every LocalizedString
 // below resolve in the user's language rather than falling back to its key.
-var plugin = MacroDeckPlugin.CreatePlugin(args)
+var builder = MacroDeckPlugin.CreatePlugin(args)
 	.UseMacroDeckLogging()
 	.UseLocalization(Strings.LocalizationCatalog)
-	.RegisterIntegration<PluginIntegration>()
-	.Build();
+	.RegisterIntegration<PluginIntegration>();
+
+builder.Services.AddHttpClient(PluginSettingsHelper.YtmDesktopHttpClientName, client =>
+{
+	client.Timeout = TimeSpan.FromSeconds(45);
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+	AllowAutoRedirect = false,
+	PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+	ConnectTimeout = TimeSpan.FromSeconds(10)
+});
+
+builder.Services.AddHttpClient(PluginSettingsHelper.LrclibHttpClientName, client =>
+{
+	client.Timeout = TimeSpan.FromSeconds(5);
+}).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+{
+	AllowAutoRedirect = false,
+	PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+	ConnectTimeout = TimeSpan.FromSeconds(5)
+});
+
+var plugin = builder.Build();
 
 await plugin.RunAsync();

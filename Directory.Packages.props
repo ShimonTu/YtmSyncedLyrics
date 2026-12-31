@@ -16,7 +16,7 @@
     <PackageVersion Include="MacroDeck.Plugin.Serilog" Version="$(MacroDeckSdkVersion)" />
     <PackageVersion Include="MacroDeck.Plugin.Testing" Version="$(MacroDeckSdkVersion)" />
     <PackageVersion Include="MacroDeck.Sdk" Version="$(MacroDeckSdkVersion)" />
-    <PackageVersion Include="MacroDeck.Ui" Version="3.0.0" />
+    <PackageVersion Include="MacroDeck.Ui" Version="$(MacroDeckSdkVersion)" />
   </ItemGroup>
   <ItemGroup>
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.0" />

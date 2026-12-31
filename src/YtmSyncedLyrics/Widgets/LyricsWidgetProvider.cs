@@ -27,6 +27,10 @@ public sealed class LyricsWidgetConfig
     public double SecondaryFontSize { get; set; } = PluginSettingsHelper.DefaultSecondaryFontSize;
     public string ActiveColor { get; set; } = PluginSettingsHelper.DefaultActiveColor;
     public string InactiveColor { get; set; } = PluginSettingsHelper.DefaultInactiveColor;
+    public bool CompactMode { get; set; }
+    public bool ShowOffsetBadge { get; set; } = true;
+    public bool ShowPlainLyrics { get; set; }
+    public bool AutoScrollPlainLyrics { get; set; } = true;
 }
 
 public static class LyricsWidgetInfo
@@ -34,7 +38,7 @@ public static class LyricsWidgetInfo
     public const string WidgetTypeId = "ytm-synced-lyrics-tile";
 
     private const string DefaultDataJson =
-        """{"offsetSeconds":0,"port":9863,"fontSize":13,"secondaryFontSize":8,"activeColor":"#FF4E45","inactiveColor":"#71717A"}""";
+        """{"offsetSeconds":0,"port":9863,"fontSize":13,"secondaryFontSize":8,"activeColor":"#FF4E45","inactiveColor":"#71717A","compactMode":false,"showOffsetBadge":true,"showPlainLyrics":false,"autoScrollPlainLyrics":true}""";
 
     private const string SchemaJson =
         """
@@ -46,7 +50,11 @@ public static class LyricsWidgetInfo
             "fontSize": { "type": "number", "minimum": 6, "maximum": 30 },
             "secondaryFontSize": { "type": "number", "minimum": 4, "maximum": 24 },
             "activeColor": { "type": "string" },
-            "inactiveColor": { "type": "string" }
+            "inactiveColor": { "type": "string" },
+            "compactMode": { "type": "boolean" },
+            "showOffsetBadge": { "type": "boolean" },
+            "showPlainLyrics": { "type": "boolean" },
+            "autoScrollPlainLyrics": { "type": "boolean" }
           }
         }
         """;
@@ -58,8 +66,8 @@ public static class LyricsWidgetInfo
 
     public static WidgetTypeDescriptor Descriptor { get; } = new(
         Id: WidgetTypeId,
-        Name: LocalizedText.FromLiteral("YTM Synced Lyrics"),
-        Description: LocalizedText.FromLiteral("Connects directly to YouTube Music Desktop App (configurable port, default 9863) and shows synced lyrics from LRCLIB."),
+        Name: Strings.Widgets.LyricsTile.Name(),
+        Description: Strings.Widgets.LyricsTile.Description(),
         DefaultData: DefaultDataJson,
         DataSchema: SchemaJson,
         HasConfiguration: true,
@@ -74,7 +82,7 @@ public static class LyricsWidgetInfo
             if (TryDeserializeConfig(data, out var parsed))
                 return parsed;
         }
-        catch
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
         {
             // Fall through to attribute lookup
         }
@@ -121,7 +129,7 @@ public static class LyricsWidgetInfo
                 }
             }
         }
-        catch
+        catch (Exception ex) when (ex is JsonException or NotSupportedException or FormatException)
         {
             // Ignore malformed JSON and fall back
         }
@@ -148,21 +156,113 @@ public static class LyricsWidgetInfo
     }
 }
 
-public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposable
+public abstract class LyricsUiSessionBase : IUiSession, IDisposable, IAsyncDisposable
+{
+    private UiView? _view;
+    private int _disposed;
+
+    protected object Sync { get; } = new();
+
+    protected bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    protected UiView View => _view ?? throw new InvalidOperationException("UI view has not been initialized.");
+
+    public event EventHandler? Changed;
+    public event EventHandler<UiSessionFaultedEventArgs>? Faulted;
+
+    protected void InitializeView(UiSurface surface, UiElement root)
+    {
+        var view = new UiView(surface, root);
+        view.Changed += OnViewChanged;
+        view.HandlerFaulted += OnViewHandlerFaulted;
+        _view = view;
+    }
+
+    private void OnViewChanged(object? sender, EventArgs e)
+    {
+        if (IsDisposed) return;
+        Changed?.Invoke(this, e);
+    }
+
+    private void OnViewHandlerFaulted(object? sender, UiHandlerFaultEventArgs e)
+    {
+        if (IsDisposed) return;
+        var message = e.ToString() ?? "UI handler faulted.";
+        Faulted?.Invoke(this, new UiSessionFaultedEventArgs(message, new InvalidOperationException(message)));
+    }
+
+    public UiTree BuildTree()
+    {
+        lock (Sync)
+        {
+            return View.Tree;
+        }
+    }
+
+    public IReadOnlyList<UiPatch> DrainPatches()
+    {
+        lock (Sync)
+        {
+            return View.DrainPatches();
+        }
+    }
+
+    public void Dispatch(UiEvent uiEvent)
+    {
+        if (uiEvent is null)
+            return;
+
+        lock (Sync)
+        {
+            View.Dispatch(uiEvent);
+        }
+    }
+
+    public void Dispatch(UiEvent uiEvent, IUiEventOrigin origin) => Dispatch(uiEvent);
+
+    protected virtual void OnDisposed()
+    {
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        lock (Sync)
+        {
+            if (_view != null)
+            {
+                _view.Changed -= OnViewChanged;
+                _view.HandlerFaulted -= OnViewHandlerFaulted;
+                _view.Dispose();
+            }
+        }
+
+        OnDisposed();
+        GC.SuppressFinalize(this);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        GC.SuppressFinalize(this);
+        return ValueTask.CompletedTask;
+    }
+}
+
+public sealed class LyricsTileSession : LyricsUiSessionBase
 {
     private const string OffsetBadgeColor = "#52525B";
 
-    private readonly object _sync = new();
     private readonly UiState<string> _prev = new(string.Empty);
     private readonly UiState<string> _curr = new("Connecting to YTMDesktop...");
     private readonly UiState<string> _next = new(string.Empty);
     private readonly UiState<string> _offsetLabel = new("0.00s");
-    private readonly UiView _view;
     private readonly Action<LyricsTileSession>? _onDisposed;
 
     private LyricWindow? _lastRendered;
     private string _lastOffsetLabel = "0.00s";
-    private int _disposed;
 
     public bool IsSample { get; }
     public double OffsetSeconds { get; }
@@ -171,9 +271,10 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
     public double SecondaryFontSize { get; }
     public string ActiveColor { get; }
     public string InactiveColor { get; }
-
-    public event EventHandler? Changed;
-    public event EventHandler<UiSessionFaultedEventArgs>? Faulted;
+    public bool CompactMode { get; }
+    public bool ShowOffsetBadge { get; }
+    public bool ShowPlainLyrics { get; }
+    public bool AutoScrollPlainLyrics { get; }
 
     public LyricsTileSession(
         UiSurface surface,
@@ -199,9 +300,13 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
         SecondaryFontSize = PluginSettingsHelper.NormalizeSecondaryFontSize(config.SecondaryFontSize);
         ActiveColor = PluginSettingsHelper.NormalizeHexColor(config.ActiveColor, PluginSettingsHelper.DefaultActiveColor);
         InactiveColor = PluginSettingsHelper.NormalizeHexColor(config.InactiveColor, PluginSettingsHelper.DefaultInactiveColor);
+        CompactMode = config.CompactMode;
+        ShowOffsetBadge = config.ShowOffsetBadge;
+        ShowPlainLyrics = config.ShowPlainLyrics;
+        AutoScrollPlainLyrics = config.AutoScrollPlainLyrics;
 
         double startOffset = PluginSettingsHelper.NormalizeOffsetSeconds(OffsetSeconds + initialRuntimeOffset);
-        _lastOffsetLabel = FormatOffset(startOffset);
+        _lastOffsetLabel = PluginSettingsHelper.FormatOffset(startOffset);
         _offsetLabel.Value = _lastOffsetLabel;
 
         if (IsSample)
@@ -224,6 +329,61 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
         var activeSize = UiSize.FromBasis(PluginSettingsHelper.ToBasis(FontSize));
         var badgeSize = UiSize.FromBasis(Math.Clamp(PluginSettingsHelper.ToBasis(SecondaryFontSize) * 0.45, 0.025, 0.048));
 
+        var children = new List<UiElement>(4);
+        if (!CompactMode)
+        {
+            children.Add(new UiTextRun
+            {
+                Key = "prev",
+                Text = UiText.From(() => _prev.Value),
+                Size = sideSize,
+                Color = InactiveColor,
+                Align = UiComponentAlignments.Center,
+                MaxLines = 1,
+                Wrap = false
+            });
+        }
+
+        children.Add(new UiTextRun
+        {
+            Key = "curr",
+            Text = UiText.From(() => _curr.Value),
+            Size = activeSize,
+            Weight = UiComponentTextWeights.Bold,
+            Color = ActiveColor,
+            Align = UiComponentAlignments.Center,
+            MaxLines = CompactMode ? 3 : 2,
+            Wrap = true
+        });
+
+        if (!CompactMode)
+        {
+            children.Add(new UiTextRun
+            {
+                Key = "next",
+                Text = UiText.From(() => _next.Value),
+                Size = sideSize,
+                Color = InactiveColor,
+                Align = UiComponentAlignments.Center,
+                MaxLines = 1,
+                Wrap = false
+            });
+        }
+
+        if (ShowOffsetBadge)
+        {
+            children.Add(new UiTextRun
+            {
+                Key = "offset-badge",
+                Text = UiText.From(() => _offsetLabel.Value),
+                Size = badgeSize,
+                Color = OffsetBadgeColor,
+                Align = UiComponentAlignments.Center,
+                MaxLines = 1,
+                Wrap = false
+            });
+        }
+
         var root = new UiStack
         {
             Key = "root",
@@ -232,68 +392,37 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
             Align = UiComponentAlignments.Center,
             Gap = UiSize.FromBasis(0.03),
             Padding = UiWidgetSafeArea.For(surface),
-            Children =
-            [
-                new UiTextRun
-                {
-                    Key = "prev",
-                    Text = UiText.From(() => _prev.Value),
-                    Size = sideSize,
-                    Color = InactiveColor,
-                    Align = UiComponentAlignments.Center,
-                    MaxLines = 1,
-                    Wrap = false
-                },
-                new UiTextRun
-                {
-                    Key = "curr",
-                    Text = UiText.From(() => _curr.Value),
-                    Size = activeSize,
-                    Weight = UiComponentTextWeights.Bold,
-                    Color = ActiveColor,
-                    Align = UiComponentAlignments.Center,
-                    MaxLines = 2,
-                    Wrap = true
-                },
-                new UiTextRun
-                {
-                    Key = "next",
-                    Text = UiText.From(() => _next.Value),
-                    Size = sideSize,
-                    Color = InactiveColor,
-                    Align = UiComponentAlignments.Center,
-                    MaxLines = 1,
-                    Wrap = false
-                },
-                new UiTextRun
-                {
-                    Key = "offset-badge",
-                    Text = UiText.From(() => _offsetLabel.Value),
-                    Size = badgeSize,
-                    Color = OffsetBadgeColor,
-                    Align = UiComponentAlignments.Center,
-                    MaxLines = 1,
-                    Wrap = false
-                }
-            ]
+            Children = children
         };
 
-        _view = new UiView(surface, root);
-        _view.Changed += OnViewChanged;
-        _view.HandlerFaulted += OnViewHandlerFaulted;
+        InitializeView(surface, root);
     }
 
-    public void UpdateWindow(LyricWindow window, double? totalOffsetSeconds = null)
+    public void UpdateWindow(LyricWindow window, double? totalOffsetSeconds = null, string? badgeSuffix = null)
     {
         string curr = string.IsNullOrWhiteSpace(window.Current) ? "♪" : window.Current;
-        var normalized = new LyricWindow(window.Previous, curr, window.Next);
-        string? newLabel = totalOffsetSeconds.HasValue
-            ? FormatOffset(totalOffsetSeconds.Value)
-            : null;
-
-        lock (_sync)
+        var normalized = CompactMode
+            ? new LyricWindow(string.Empty, curr, string.Empty)
+            : new LyricWindow(window.Previous, curr, window.Next);
+        string? newLabel = null;
+        if (ShowOffsetBadge)
         {
-            if (Volatile.Read(ref _disposed) != 0 || IsSample)
+            if (totalOffsetSeconds.HasValue)
+            {
+                string offsetPart = PluginSettingsHelper.FormatOffset(totalOffsetSeconds.Value);
+                newLabel = string.IsNullOrWhiteSpace(badgeSuffix)
+                    ? offsetPart
+                    : $"{offsetPart} · {badgeSuffix}";
+            }
+            else if (!string.IsNullOrWhiteSpace(badgeSuffix))
+            {
+                newLabel = badgeSuffix;
+            }
+        }
+
+        lock (Sync)
+        {
+            if (IsDisposed || IsSample)
                 return;
 
             bool windowChanged = _lastRendered != normalized;
@@ -301,7 +430,7 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
             if (!windowChanged && !labelChanged)
                 return;
 
-            using (_view.Batch())
+            using (View.Batch())
             {
                 if (windowChanged)
                 {
@@ -320,87 +449,11 @@ public sealed class LyricsTileSession : IUiSession, IDisposable, IAsyncDisposabl
         }
     }
 
-    private static string FormatOffset(double seconds)
-    {
-        double clamped = PluginSettingsHelper.NormalizeOffsetSeconds(seconds);
-        if (Math.Abs(clamped) < 0.005)
-            clamped = 0.0;
-        return $"{clamped:+0.00;-0.00;0.00}s";
-    }
-
-    private void OnViewChanged(object? sender, EventArgs e)
-    {
-        if (Volatile.Read(ref _disposed) != 0) return;
-        Changed?.Invoke(this, e);
-    }
-
-    private void OnViewHandlerFaulted(object? sender, UiHandlerFaultEventArgs e)
-    {
-        if (Volatile.Read(ref _disposed) != 0) return;
-        var message = e.ToString() ?? "UI handler faulted.";
-        Faulted?.Invoke(this, new UiSessionFaultedEventArgs(message, new InvalidOperationException(message)));
-    }
-
-    public UiTree BuildTree()
-    {
-        lock (_sync)
-        {
-            return _view.Tree;
-        }
-    }
-
-    public IReadOnlyList<UiPatch> DrainPatches()
-    {
-        lock (_sync)
-        {
-            return _view.DrainPatches();
-        }
-    }
-
-    public void Dispatch(UiEvent uiEvent)
-    {
-        if (uiEvent is null)
-            return;
-
-        lock (_sync)
-        {
-            _view.Dispatch(uiEvent);
-        }
-    }
-
-    public void Dispatch(UiEvent uiEvent, IUiEventOrigin origin) => Dispatch(uiEvent);
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-
-        lock (_sync)
-        {
-            _view.Changed -= OnViewChanged;
-            _view.HandlerFaulted -= OnViewHandlerFaulted;
-            _view.Dispose();
-        }
-
-        _onDisposed?.Invoke(this);
-    }
-
-    public ValueTask DisposeAsync()
-    {
-        Dispose();
-        return ValueTask.CompletedTask;
-    }
+    protected override void OnDisposed() => _onDisposed?.Invoke(this);
 }
 
-public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposable
+public sealed class LyricsConfigSession : LyricsUiSessionBase
 {
-    private readonly object _sync = new();
-    private readonly UiView _view;
-    private int _disposed;
-
-    public event EventHandler? Changed;
-    public event EventHandler<UiSessionFaultedEventArgs>? Faulted;
-
     public LyricsConfigSession(UiSurface surface)
     {
         var config = LyricsWidgetInfo.ParseConfig(surface);
@@ -410,6 +463,115 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
         var secondaryFontSize = new UiState<double>(PluginSettingsHelper.NormalizeSecondaryFontSize(config.SecondaryFontSize));
         var activeColor = new UiState<string>(PluginSettingsHelper.NormalizeHexColor(config.ActiveColor, PluginSettingsHelper.DefaultActiveColor));
         var inactiveColor = new UiState<string>(PluginSettingsHelper.NormalizeHexColor(config.InactiveColor, PluginSettingsHelper.DefaultInactiveColor));
+        var compactMode = new UiState<bool>(config.CompactMode);
+        var showOffsetBadge = new UiState<bool>(config.ShowOffsetBadge);
+        var showPlainLyrics = new UiState<bool>(config.ShowPlainLyrics);
+        var autoScrollPlainLyrics = new UiState<bool>(config.AutoScrollPlainLyrics);
+        string? localLyricsFolder = LocalLrcProvider.EnsureDirectoryExists();
+
+        var stackChildren = new List<UiElement>
+        {
+            new UiNumberInput
+            {
+                Key = "port",
+                Label = Strings.Widgets.LyricsTile.Config.Port.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.Port.Description(),
+                Min = PluginSettingsHelper.MinPort,
+                Max = PluginSettingsHelper.MaxPort,
+                Step = 1.0,
+                Binding = Bind.To(port)
+            },
+            new UiNumberInput
+            {
+                Key = "offsetSeconds",
+                Label = Strings.Widgets.LyricsTile.Config.OffsetSeconds.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.OffsetSeconds.Description(),
+                Min = PluginSettingsHelper.MinOffsetSeconds,
+                Max = PluginSettingsHelper.MaxOffsetSeconds,
+                Step = 0.25,
+                Binding = Bind.To(offsetSec)
+            },
+            new UiNumberInput
+            {
+                Key = "fontSize",
+                Label = Strings.Widgets.LyricsTile.Config.FontSize.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.FontSize.Description(),
+                Min = PluginSettingsHelper.MinFontSize,
+                Max = PluginSettingsHelper.MaxFontSize,
+                Step = 1.0,
+                Binding = Bind.To(fontSize)
+            },
+            new UiNumberInput
+            {
+                Key = "secondaryFontSize",
+                Label = Strings.Widgets.LyricsTile.Config.SecondaryFontSize.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.SecondaryFontSize.Description(),
+                Min = PluginSettingsHelper.MinSecondaryFontSize,
+                Max = PluginSettingsHelper.MaxSecondaryFontSize,
+                Step = 1.0,
+                Binding = Bind.To(secondaryFontSize)
+            },
+            new UiColorInput
+            {
+                Key = "activeColor",
+                Label = Strings.Widgets.LyricsTile.Config.ActiveColor.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.ActiveColor.Description(),
+                Binding = Bind.To(activeColor)
+            },
+            new UiColorInput
+            {
+                Key = "inactiveColor",
+                Label = Strings.Widgets.LyricsTile.Config.InactiveColor.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.InactiveColor.Description(),
+                Binding = Bind.To(inactiveColor)
+            },
+            new UiBooleanInput
+            {
+                Key = "compactMode",
+                Label = Strings.Widgets.LyricsTile.Config.CompactMode.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.CompactMode.Description(),
+                Binding = Bind.To(compactMode)
+            },
+            new UiBooleanInput
+            {
+                Key = "showOffsetBadge",
+                Label = Strings.Widgets.LyricsTile.Config.ShowOffsetBadge.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.ShowOffsetBadge.Description(),
+                Binding = Bind.To(showOffsetBadge)
+            },
+            new UiBooleanInput
+            {
+                Key = "showPlainLyrics",
+                Label = Strings.Widgets.LyricsTile.Config.ShowPlainLyrics.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.ShowPlainLyrics.Description(),
+                Binding = Bind.To(showPlainLyrics)
+            },
+            new UiBooleanInput
+            {
+                Key = "autoScrollPlainLyrics",
+                Label = Strings.Widgets.LyricsTile.Config.AutoScrollPlainLyrics.Label(),
+                Description = Strings.Widgets.LyricsTile.Config.AutoScrollPlainLyrics.Description(),
+                Binding = Bind.To(autoScrollPlainLyrics)
+            }
+        };
+
+        if (!string.IsNullOrWhiteSpace(localLyricsFolder))
+        {
+            stackChildren.Add(new UiCopyValue
+            {
+                Key = "localLyricsFolder",
+                Label = Strings.Widgets.LyricsTile.Config.LocalLyricsFolder.Label(),
+                Value = localLyricsFolder
+            });
+        }
+        else
+        {
+            stackChildren.Add(new UiInstruction
+            {
+                Key = "localLyricsFolderHint",
+                Text = Strings.Widgets.LyricsTile.Config.LocalLyricsFolder.Unavailable()
+            });
+        }
 
         var root = new UiWidgetConfiguration
         {
@@ -424,131 +586,12 @@ public sealed class LyricsConfigSession : IUiSession, IDisposable, IAsyncDisposa
                         Key = "stack",
                         Direction = UiComponentDirections.Vertical,
                         Gap = UiStackGaps.Medium,
-                        Children =
-                        [
-                            new UiNumberInput
-                            {
-                                Key = "port",
-                                Label = "YTMDesktop Port",
-                                Description = "Local Companion Server port on 127.0.0.1 (default: 9863).",
-                                Min = 1.0,
-                                Max = 65535.0,
-                                Step = 1.0,
-                                Binding = Bind.To(port)
-                            },
-                            new UiNumberInput
-                            {
-                                Key = "offsetSeconds",
-                                Label = "Sync Offset (seconds)",
-                                Description = "Shift lyrics later (negative) or earlier (positive).",
-                                Min = PluginSettingsHelper.MinOffsetSeconds,
-                                Max = PluginSettingsHelper.MaxOffsetSeconds,
-                                Step = 0.25,
-                                Binding = Bind.To(offsetSec)
-                            },
-                            new UiNumberInput
-                            {
-                                Key = "fontSize",
-                                Label = "Active Lyric Size (% of tile)",
-                                Description = "Current line size relative to tile basis (default: 13).",
-                                Min = 6.0,
-                                Max = 30.0,
-                                Step = 1.0,
-                                Binding = Bind.To(fontSize)
-                            },
-                            new UiNumberInput
-                            {
-                                Key = "secondaryFontSize",
-                                Label = "Previous / Next Line Size (% of tile)",
-                                Description = "Side lines size relative to tile basis (default: 8).",
-                                Min = 4.0,
-                                Max = 24.0,
-                                Step = 1.0,
-                                Binding = Bind.To(secondaryFontSize)
-                            },
-                            new UiColorInput
-                            {
-                                Key = "activeColor",
-                                Label = "Active Lyric Color (hex)",
-                                Description = "Hex color for the current line (e.g. #FF4E45).",
-                                Binding = Bind.To(activeColor)
-                            },
-                            new UiColorInput
-                            {
-                                Key = "inactiveColor",
-                                Label = "Previous / Next Line Color (hex)",
-                                Description = "Hex color for surrounding lines (e.g. #71717A).",
-                                Binding = Bind.To(inactiveColor)
-                            }
-                        ]
+                        Children = stackChildren
                     }
                 ]
             }
         };
 
-        _view = new UiView(surface, root);
-        _view.Changed += OnViewChanged;
-        _view.HandlerFaulted += OnViewHandlerFaulted;
-    }
-
-    private void OnViewChanged(object? sender, EventArgs e)
-    {
-        if (Volatile.Read(ref _disposed) != 0) return;
-        Changed?.Invoke(this, e);
-    }
-
-    private void OnViewHandlerFaulted(object? sender, UiHandlerFaultEventArgs e)
-    {
-        if (Volatile.Read(ref _disposed) != 0) return;
-        var message = e.ToString() ?? "UI handler faulted.";
-        Faulted?.Invoke(this, new UiSessionFaultedEventArgs(message, new InvalidOperationException(message)));
-    }
-
-    public UiTree BuildTree()
-    {
-        lock (_sync)
-        {
-            return _view.Tree;
-        }
-    }
-
-    public IReadOnlyList<UiPatch> DrainPatches()
-    {
-        lock (_sync)
-        {
-            return _view.DrainPatches();
-        }
-    }
-
-    public void Dispatch(UiEvent uiEvent)
-    {
-        if (uiEvent is null)
-            return;
-
-        lock (_sync)
-        {
-            _view.Dispatch(uiEvent);
-        }
-    }
-
-    public void Dispatch(UiEvent uiEvent, IUiEventOrigin origin) => Dispatch(uiEvent);
-
-    public void Dispose()
-    {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-
-        lock (_sync)
-        {
-            _view.Changed -= OnViewChanged;
-            _view.HandlerFaulted -= OnViewHandlerFaulted;
-            _view.Dispose();
-        }
-    }
-
-    public ValueTask DisposeAsync()
-    {
-        Dispose();
-        return ValueTask.CompletedTask;
+        InitializeView(surface, root);
     }
 }

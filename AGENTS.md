@@ -3,89 +3,66 @@
 This file must be kept up to date. When a rule here stops matching reality, or a new rule emerges from
 work in this repository, update this file as part of that change rather than leaving it to drift.
 
-This repository is the **starting point for a Macro Deck 3 out-of-process plugin**, and it is
-simultaneously the content of the `dotnet new macrodeck-plugin` template package. The plugin under
-`src/YtmSyncedLyrics/` is deliberately minimal: one integration and one example action,
-`LogMessageAction`, which exists solely to show the localized shape of an action end to end. It is
-meant to be replaced by the plugin's real first action, not grown into a second sample. Nothing else
-is demonstrated here.
+This repository contains the **YTM Synced Lyrics** Macro Deck 3 out-of-process plugin
+(`io.github.shimontu.ytm-synced-lyrics`). It connects locally to YouTube Music Desktop App's Companion
+Server on `127.0.0.1` and displays real-time synced (and unsynced fallback) lyrics fetched from local
+`.lrc` overrides or LRCLIB via a Macro Deck widget tile, deck control actions, per-track saved offsets,
+and nine output variables.
 
-Worked examples of every capability live in the
-[sample plugins repository](https://github.com/Macro-Deck-App/Macro-Deck-Sample-Plugins), not here.
-Read from there rather than growing this template.
+Worked examples of other Macro Deck SDK capabilities live in the
+[sample plugins repository](https://github.com/Macro-Deck-App/Macro-Deck-Sample-Plugins).
 
-[README.md](README.md) is the human-facing guide: how to build, how to run against a real host, how to
-pack. This file is the rule set for writing the plugin. Read it before changing code. The template
-package itself is covered by
-[packaging/README.md](https://github.com/Macro-Deck-App/Macro-Deck-Plugin-Template/blob/main/packaging/README.md).
+[README.md](README.md) and [INSTALL.md](INSTALL.md) are the user-facing guides. This file is the rule
+set for writing and verifying changes in this plugin. Read it before changing code.
 
 ## Orientation
 
 ```
 src/YtmSyncedLyrics/
-  Program.cs             builder chain - a few lines and a RunAsync
-  manifest.json          identity, icon, per-platform entrypoints
-  macrodeck-build.json   one publish target per declared entrypoint
-  PluginIntegration.cs   the integration: lifecycle and capability opt-ins
-  LogMessageAction.cs    the example action, localized end to end
+  Program.cs                  builder chain, IHttpClientFactory setup, RunAsync
+  manifest.json               identity, icon, per-platform entrypoints, AI declaration
+  macrodeck-build.json        one publish target per declared entrypoint
+  PluginIntegration.cs        integration lifecycle, sync loop, TrackLoadCoordinator, variable publishing
+  OffsetActions.cs            deck action definitions (offsets, next match, plain scroll)
+  Services/
+    PluginSettingsHelper.cs   defaults, clamping, formatting, bounded HTTP reads
+    TrackOffsetStore.cs       bounded per-track offset persistence in plugin data directory
+    YtmDesktopClient.cs       Companion API pairing, Socket.IO realtime stream, REST fallback
+    Lyrics/
+      LyricsModels.cs         lyric records and ScriptFamily enum
+      LocalLrcProvider.cs     optional local .lrc override reader in plugin data directory
+      MetadataNormalizer.cs   3-tier Unicode/script normalization and cleaning
+      LrcQualityValidator.cs  LRC/Enhanced-LRC parser, offset and quality validator
+      PlainLyricsPacer.cs     stanza/word-weighted virtual timestamp pacer for plain lyrics
+      LyricMatcher.cs         strict, broad, cover, and title-only multilingual scoring
+      LrclibRateLimiter.cs    host-wide 429/503 circuit breaker and pacing
+      AdaptiveQueryPlanner.cs signal-driven 5-call LRCLIB lookup planner
+      LyricsEngine.cs         LRCLIB HTTP client, plain fallback, O(1) LRU cache, binary-search lookup
+  Widgets/
+    LyricsWidgetProvider.cs   widget descriptor, shared UI session base, tile and config sessions
   Localization/Strings.resx   default-culture strings; Strings.<tag>.resx per language
-  Assets/icon.svg        the icon the manifest declares
+  Assets/icon.svg             the icon the manifest declares
   Properties/launchSettings.json   the single real-host debug profile
 tests/YtmSyncedLyrics.Tests/
-  PluginIntegrationTests.cs   the plugin builds, the action runs, the catalog is wired
+  PluginIntegrationTests.cs   deck actions, TrackLoadCoordinator, TrackOffsetStore, settings, localization
+  LyricMatcherTests.cs        normalization, scoring, LRC/Enhanced LRC, plain fallback, local LRC, caching
+  YtmClientAndWidgetTests.cs  YtmDesktopClient parsing/clamping/framing and widget session tests
 ```
-
-The template repository carries two more directories that a generated plugin does not:
-`.template.config/` (the `dotnet new` definition) and `packaging/` (the template package project, kept
-out of the solution on purpose).
-
-`.template.config/content/` holds the *only* deliberate copies in this repository: conditional variants
-of `manifest.json` and `macrodeck-build.json`. `dotnet new` selects platforms and omits unsupplied
-optional fields with `//#if` markers, which would make the checked-in files invalid JSON and break
-`macrodeck-plugin validate`, `build` and the manifest reader. So the files under `src/` stay valid and
-the templated variants replace them during generation. **Change one, change the other**: rendering the
-template with default parameters must reproduce the `src/` files byte for byte, which CI checks.
 
 Authoritative upstream documentation, in the
 [Macro Deck 3 repository](https://github.com/Macro-Deck-App/Macro-Deck-3/tree/main/docs/plugin-development):
 `sdk-reference.md` (every contract type), `plugin-hosting.md` (builder, registration modes, manifest,
 artifact, environment variables), `capability-parity.md` (what behaves differently out of process),
 `analyzers.md`, `conformance.md`, `testing-plugins.md`, `cli.md`. When a question is about SDK behaviour
-rather than this template's own code, look there rather than guessing.
+rather than this plugin's own code, look there rather than guessing.
 
-## Before you start on a fresh plugin
+`MacroDeck.Plugin.Analyzers` is referenced with `PrivateAssets="all"` - 13 compile-time diagnostics that
+catch most of the mistakes below while you type, plus the `[MacroDeckSdkUsage]` attribute the host reads
+to report real deprecation usage instead of inferring it. Keep it.
 
-`dotnet new macrodeck-plugin` sets the identity and the publication metadata for you:
-
-```bash
-dotnet new macrodeck-plugin -n <Name> --pluginId <id> --pluginName "<Display name>" \
-  --publisher "<Publisher>" --repository <url> --platforms win-x64 --platforms osx-arm64
-```
-
-`--publisher`, `--description`, `--license`, `--repository`, `--homepage` and `--platforms` all land in
-`manifest.json` natively, and `--platforms` drives `macrodeck-build.json` with it. `--homepage` is
-omitted rather than written empty when not supplied, because the schema requires an absolute URL.
-`--repository` is always written and defaults to a placeholder the Store refuses, so pass the real
-one. `macrodeck-plugin new` collects the same values and passes them through.
-
-A repository *cloned* from this template still carries the template's identity, so fix that first, in
-one change:
-
-1. `manifest.json` - `id` (reverse-domain, lowercase, at least two dot-joined kebab segments, e.g.
-   `com.example.my-plugin`), `name`, `version`, `description`, `publisher.name`, `repository`, and
-   `entrypoints` plus the matching `macrodeck-build.json` targets for the platforms you actually ship.
-2. Rename the project, the test project, the solution file and the namespace. The project's
-   `AssemblyName` and `RootNamespace` are pinned: the first names the executable, so change it together
-   with the `entrypoints` paths - never one without the other, or `macrodeck-plugin build` fails with
-   `entrypoint-missing`; the second is where the generated `Strings` class lives.
-3. Replace `Assets/icon.svg`. The manifest's `icon` path is the single source of truth and the host
-   reads that file directly - there is no icon code to change.
-4. Replace `LogMessageAction` with the plugin's real first action, and its keys in
-   `Localization/Strings.resx` with real ones.
-
-`MacroDeck.Plugin.Analyzers` is already referenced with `PrivateAssets="all"` - 13 compile-time
-diagnostics that catch most of the mistakes below while you type, plus the `[MacroDeckSdkUsage]`
-attribute the host reads to report real deprecation usage instead of inferring it. Keep it.
+Keep `<Version>` in `src/YtmSyncedLyrics/YtmSyncedLyrics.csproj` aligned with `"version"` in
+`src/YtmSyncedLyrics/manifest.json`, because `PluginSettingsHelper.ResolveAppVersion()` reads the
+assembly version for YTMDesktop pairing metadata and the LRCLIB `User-Agent`.
 
 ## Store gate
 
@@ -410,9 +387,8 @@ match.
 
 - Work on a branch, not directly on `main`. Use `feature/`, `fix/`, `refactor/`, `chore/`, `docs/` or
   `ci/` with a short kebab-case description, and an issue number where one exists.
-- Publishing the template package requires a pushed semantic-version tag such as
-  `v3.0.0-preview.3`. The publish workflow removes the leading `v` and uses the rest as the NuGet
-  package version. A push to `main` alone never publishes.
+- Publishing a plugin release to the Macro Deck Store happens via `.github/workflows/release.yml` when a
+  GitHub Release is published.
 - Keep changes focused; no unrelated reformatting.
 - Do not push or open a pull request unless asked.
 - Do not add AI attribution or co-author trailers.

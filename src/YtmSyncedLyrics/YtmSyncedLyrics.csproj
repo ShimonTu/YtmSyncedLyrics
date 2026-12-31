@@ -9,6 +9,7 @@
         <RootNamespace>YtmSyncedLyrics</RootNamespace>
         <IsPackable>false</IsPackable>
         <UserSecretsId>YtmSyncedLyrics-PluginDevelopment</UserSecretsId>
+        <Version>1.0.5</Version>
     </PropertyGroup>
 
     <!-- Microsoft.NET.Sdk plus this framework reference, not Microsoft.NET.Sdk.Web: a plugin is a
@@ -30,6 +31,10 @@
         <PackageReference Include="MacroDeck.Plugin.Serilog" />
         <PackageReference Include="MacroDeck.Sdk" />
         <PackageReference Include="MacroDeck.Ui" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <InternalsVisibleTo Include="YtmSyncedLyrics.Tests" />
     </ItemGroup>
 
     <!-- The SDK reads the manifest from the content root at startup and resolves the icon path against

@@ -21,6 +21,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     private const int TrackSwitchDebounceMs = 350;
 
     private readonly ILogger _logger;
+    private readonly IHttpClientFactory? _httpClientFactory;
     private readonly object _sessionsLock = new();
     private readonly object _loopLock = new();
     private readonly object _publishStateLock = new();
@@ -31,12 +32,14 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     private readonly Dictionary<string, Guid> _outputVarIds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _lastPublishedValues = new(StringComparer.Ordinal);
     private readonly TrackLoadCoordinator _coordinator;
+    private readonly TrackOffsetStore _offsetStore;
 
     private IIntegrationContext? _context;
     private YtmDesktopClient? _ytmClient;
     private LyricsEngine? _lyricsEngine;
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
+    private Task? _publishTask;
     private LyricWindow _lastWindow = new(string.Empty, "Connecting to YTMDesktop...", string.Empty);
     private LyricWindow? _pendingPublishWindow;
     private bool _pendingOffsetPublish;
@@ -44,14 +47,25 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
     private bool _pendingResetVars;
     private int _activePort = PluginSettingsHelper.DefaultPort;
     private double _runtimeOffsetSeconds;
+    private string _currentOffsetTrackKey = string.Empty;
     private long _lastHostCallTick;
     private long _lastVarWarnTick;
     private bool _hasTrackWindow;
+    private bool? _lastObservedIsPlaying;
     private int _disposed;
 
-    public PluginIntegration(ILogger logger)
+    public PluginIntegration(ILogger logger, IHttpClientFactory? httpClientFactory = null)
     {
         _logger = logger.ForContext<PluginIntegration>();
+        _httpClientFactory = httpClientFactory;
+        _offsetStore = new TrackOffsetStore(
+            logWarn: (ex, msg) =>
+            {
+                if (ex != null)
+                    _logger.Warning(ex, "{Message}", msg);
+                else
+                    _logger.Warning("{Message}", msg);
+            });
         _coordinator = new TrackLoadCoordinator(
             debounceMs: TrackSwitchDebounceMs,
             onShowLoading: ShowLoadingWindow,
@@ -62,19 +76,34 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         [
             new OffsetActionDefinition(
                 id: "ytm-offset-decrease",
-                name: "Lyrics Offset -0.25s",
-                description: "Shift synced lyrics 0.25 seconds later across active tiles.",
+                name: Strings.Actions.OffsetDecrease.Name(),
+                description: Strings.Actions.OffsetDecrease.Description(),
                 execute: () => AdjustRuntimeOffset(-OffsetStepSeconds)),
             new OffsetActionDefinition(
                 id: "ytm-offset-increase",
-                name: "Lyrics Offset +0.25s",
-                description: "Shift synced lyrics 0.25 seconds earlier across active tiles.",
+                name: Strings.Actions.OffsetIncrease.Name(),
+                description: Strings.Actions.OffsetIncrease.Description(),
                 execute: () => AdjustRuntimeOffset(OffsetStepSeconds)),
             new OffsetActionDefinition(
                 id: "ytm-offset-reset",
-                name: "Lyrics Offset Reset",
-                description: "Reset runtime synced lyrics offset to 0.00s.",
-                execute: ResetRuntimeOffset)
+                name: Strings.Actions.OffsetReset.Name(),
+                description: Strings.Actions.OffsetReset.Description(),
+                execute: ResetRuntimeOffset),
+            new OffsetActionDefinition(
+                id: "ytm-lyrics-next-match",
+                name: Strings.Actions.NextMatch.Name(),
+                description: Strings.Actions.NextMatch.Description(),
+                execute: () => SelectNextLyricMatch()),
+            new OffsetActionDefinition(
+                id: "ytm-lyrics-scroll-up",
+                name: Strings.Actions.ScrollUp.Name(),
+                description: Strings.Actions.ScrollUp.Description(),
+                execute: () => ScrollPlainLyrics(-1)),
+            new OffsetActionDefinition(
+                id: "ytm-lyrics-scroll-down",
+                name: Strings.Actions.ScrollDown.Name(),
+                description: Strings.Actions.ScrollDown.Description(),
+                execute: () => ScrollPlainLyrics(1))
         ];
     }
 
@@ -120,25 +149,84 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             return;
 
         double updated;
+        string trackKey;
         lock (_offsetLock)
         {
             updated = PluginSettingsHelper.NormalizeOffsetSeconds(_runtimeOffsetSeconds + deltaSeconds);
             _runtimeOffsetSeconds = updated;
+            trackKey = _currentOffsetTrackKey;
         }
 
-        _logger.Information("Adjusted lyrics sync offset to {Offset}.", FormatOffset(updated));
+        if (trackKey.Length > 0)
+            _offsetStore.SetOffsetByKey(trackKey, updated);
+
+        _logger.Information("Adjusted lyrics sync offset to {Offset}.", PluginSettingsHelper.FormatOffset(updated));
         RefreshActiveSessionsNow();
     }
 
     public void ResetRuntimeOffset()
     {
+        string trackKey;
         lock (_offsetLock)
         {
             _runtimeOffsetSeconds = 0.0;
+            trackKey = _currentOffsetTrackKey;
         }
+
+        if (trackKey.Length > 0)
+            _offsetStore.RemoveOffsetByKey(trackKey);
+
+        LyricsEngine? engine;
+        lock (_loopLock)
+        {
+            engine = _lyricsEngine;
+        }
+        engine?.ResetPlainLineBias();
 
         _logger.Information("Reset lyrics sync offset to 0.00s.");
         RefreshActiveSessionsNow();
+    }
+
+    public bool SelectNextLyricMatch()
+    {
+        LyricsEngine? engine;
+        lock (_loopLock)
+        {
+            engine = _lyricsEngine;
+        }
+
+        if (engine == null || !engine.SelectNextCandidate())
+            return false;
+
+        var (idx, count, active) = engine.GetActiveMatchInfo();
+        if (active != null)
+        {
+            _logger.Information(
+                "Switched lyric match to {MatchIndex}/{MatchCount}: '{Title}' by '{Artist}' (album='{Album}').",
+                idx + 1,
+                count,
+                active.Title,
+                active.Artist,
+                active.Album);
+        }
+
+        RefreshActiveSessionsNow();
+        return true;
+    }
+
+    public bool ScrollPlainLyrics(int delta)
+    {
+        LyricsEngine? engine;
+        lock (_loopLock)
+        {
+            engine = _lyricsEngine;
+        }
+
+        if (engine == null || !engine.ScrollPlainLyrics(delta))
+            return false;
+
+        RefreshActiveSessionsNow();
+        return true;
     }
 
     public Task InitializeAsync(IIntegrationContext context)
@@ -152,13 +240,27 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         }
 
         int port;
+        LyricWindow currentWindow;
         lock (_loopLock)
         {
             port = _activePort;
+            currentWindow = _lastWindow;
         }
 
+        string? localLyricsDir = LocalLrcProvider.EnsureDirectoryExists(
+            logWarn: (ex, msg) =>
+            {
+                if (ex != null)
+                    _logger.Warning(ex, "{Message}", msg);
+                else
+                    _logger.Warning("{Message}", msg);
+            });
+
         StartServices(context.Http.UserAgent, port);
+        EnqueuePublishLyrics(currentWindow);
         _logger.Information("YTM Synced Lyrics initialized (direct YTMDesktop Companion API on 127.0.0.1:{Port}).", port);
+        if (localLyricsDir != null)
+            _logger.Information("Local .lrc override folder: {LocalLyricsDirectory}", localLyricsDir);
         return Task.CompletedTask;
     }
 
@@ -263,21 +365,26 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
+        Task? publishTask;
         lock (_publishStateLock)
         {
             _pendingPublishWindow = null;
             _pendingOffsetPublish = false;
+            publishTask = _publishTask;
+            _publishTask = null;
         }
 
         _coordinator.Dispose();
 
         CancellationTokenSource? cts;
+        Task? loopTask;
         YtmDesktopClient? client;
         LyricsEngine? engine;
 
         lock (_loopLock)
         {
             cts = _loopCts;
+            loopTask = _loopTask;
             client = _ytmClient;
             engine = _lyricsEngine;
             _loopCts = null;
@@ -289,13 +396,36 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         if (cts != null)
         {
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
-            cts.Dispose();
         }
 
         client?.Dispose();
         engine?.Dispose();
-        _hostCallLock.Dispose();
-        _serviceLock.Dispose();
+
+        var pendingTasks = new List<Task>(2);
+        if (loopTask != null && !loopTask.IsCompleted)
+            pendingTasks.Add(loopTask);
+        if (publishTask != null && !publishTask.IsCompleted)
+            pendingTasks.Add(publishTask);
+
+        if (pendingTasks.Count == 0)
+        {
+            cts?.Dispose();
+            _hostCallLock.Dispose();
+            _serviceLock.Dispose();
+        }
+        else
+        {
+            _ = Task.WhenAll(pendingTasks).ContinueWith(
+                _ =>
+                {
+                    cts?.Dispose();
+                    _hostCallLock.Dispose();
+                    _serviceLock.Dispose();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 
     private YtmDesktopClient CreateYtmClient(int port)
@@ -310,7 +440,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                     _logger.Warning(ex, "{Message}", msg);
                 else
                     _logger.Warning("{Message}", msg);
-            });
+            },
+            httpClient: _httpClientFactory?.CreateClient(PluginSettingsHelper.YtmDesktopHttpClientName));
         created.StatusUpdated += (status, forceShow) =>
         {
             var statusWindow = new LyricWindow(string.Empty, status, string.Empty);
@@ -333,6 +464,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             if (shouldBroadcast)
             {
                 UpdateAllSessions(statusWindow);
+                EnqueuePublishLyrics(statusWindow);
             }
         };
         return created;
@@ -428,7 +560,8 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             _lyricsEngine = new LyricsEngine(
                 userAgent,
                 msg => _logger.Information("{Message}", msg),
-                (ex, msg) => _logger.Warning(ex, "{Message}", msg));
+                (ex, msg) => _logger.Warning(ex, "{Message}", msg),
+                httpClient: _httpClientFactory?.CreateClient(PluginSettingsHelper.LrclibHttpClientName));
 
             _ytmClient?.Dispose();
             _ytmClient = CreateYtmClient(_activePort);
@@ -462,6 +595,15 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             _lyricsEngine = null;
         }
 
+        Task? publishTask;
+        lock (_publishStateLock)
+        {
+            _pendingPublishWindow = null;
+            _pendingOffsetPublish = false;
+            publishTask = _publishTask;
+            _publishTask = null;
+        }
+
         if (cts != null)
         {
             try { cts.Cancel(); } catch (ObjectDisposedException) { }
@@ -472,6 +614,11 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         if (task != null)
         {
             try { await task.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* ignored */ }
+        }
+
+        if (publishTask != null)
+        {
+            try { await publishTask.WaitAsync(TimeSpan.FromSeconds(5)); } catch { /* ignored */ }
         }
 
         if (client != null)
@@ -543,7 +690,11 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             return;
         }
 
-        var baseWindow = engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + runtimeOffset));
+        bool anyShowsPlain = AnySessionShowsPlain(sessions);
+        var baseWindow = engine.GetWindowAt(
+            Math.Max(0, state.ProgressSeconds + runtimeOffset),
+            autoScrollPlain: true,
+            showPlainLyrics: anyShowsPlain);
         bool windowChanged;
         lock (_loopLock)
         {
@@ -563,13 +714,25 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
 
         EnqueuePublishLyrics(baseWindow);
 
+        var (matchIdx, matchCount, _) = engine.GetActiveMatchInfo();
         foreach (var session in sessions)
         {
             double totalOffset = PluginSettingsHelper.NormalizeOffsetSeconds(session.OffsetSeconds + runtimeOffset);
-            var window = Math.Abs(session.OffsetSeconds) < 0.001
-                ? baseWindow
-                : engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + totalOffset));
-            session.UpdateWindow(window, totalOffset);
+            double effectiveTime = Math.Max(0, state.ProgressSeconds + totalOffset);
+            var (isPlain, plainCurrent, plainTotal, isAutoScroll, isUnverified) = session.ShowPlainLyrics
+                ? engine.GetPlainLyricsState(effectiveTime, session.AutoScrollPlainLyrics)
+                : (false, 0, 0, false, false);
+
+            string? badgeSuffix = BuildBadgeSuffix(
+                isPlain,
+                plainCurrent,
+                plainTotal,
+                isAutoScroll,
+                isUnverified,
+                matchIdx,
+                session.ShowPlainLyrics || !string.Equals(engine.ActiveStatusKey, "plain", StringComparison.Ordinal) ? matchCount : 0);
+            var window = engine.GetWindowAt(effectiveTime, session.AutoScrollPlainLyrics, session.ShowPlainLyrics);
+            session.UpdateWindow(window, isPlain ? null : totalOffset, badgeSuffix);
         }
     }
 
@@ -595,8 +758,41 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                         continue;
 
                     var state = client.GetCurrentState();
-                    if (state == null || string.IsNullOrWhiteSpace(state.Title))
+                    if (state == null)
                         continue;
+
+                    if (string.IsNullOrWhiteSpace(state.Title))
+                    {
+                        bool clearedTrack = false;
+                        var idleWindow = new LyricWindow(string.Empty, string.Empty, string.Empty);
+                        lock (_loopLock)
+                        {
+                            if (_hasTrackWindow && ReferenceEquals(_ytmClient, client))
+                            {
+                                _hasTrackWindow = false;
+                                _lastWindow = idleWindow;
+                                clearedTrack = true;
+                            }
+                        }
+
+                        if (clearedTrack)
+                        {
+                            _coordinator.CancelAndReset();
+                            UpdateAllSessions(idleWindow);
+                            EnqueuePublishLyrics(idleWindow);
+                        }
+
+                        continue;
+                    }
+
+                    // Restore saved per-track offset when playback transitions to a different track
+                    ApplySavedOffsetForTrack(state);
+
+                    if (_lastObservedIsPlaying != state.IsPlaying)
+                    {
+                        _lastObservedIsPlaying = state.IsPlaying;
+                        EnqueueOffsetPublish();
+                    }
 
                     // Non-blocking: schedules debounced/cancellable LRCLIB load on background task if needed
                     _coordinator.ObserveState(state, engine, ct);
@@ -604,8 +800,18 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                     if (!_coordinator.IsTrackReady(state, engine))
                         continue;
 
+                    List<LyricsTileSession> sessions;
+                    lock (_sessionsLock)
+                    {
+                        sessions = [.. _activeTileSessions];
+                    }
+
+                    bool anyShowsPlain = AnySessionShowsPlain(sessions);
                     double runtimeOffset = RuntimeOffsetSeconds;
-                    var baseWindow = engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + runtimeOffset));
+                    var baseWindow = engine.GetWindowAt(
+                        Math.Max(0, state.ProgressSeconds + runtimeOffset),
+                        autoScrollPlain: true,
+                        showPlainLyrics: anyShowsPlain);
                     bool windowChanged;
                     lock (_loopLock)
                     {
@@ -630,19 +836,25 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                         EnqueuePublishLyrics(baseWindow);
                     }
 
-                    List<LyricsTileSession> sessions;
-                    lock (_sessionsLock)
-                    {
-                        sessions = [.. _activeTileSessions];
-                    }
-
+                    var (matchIdx, matchCount, _) = engine.GetActiveMatchInfo();
                     foreach (var session in sessions)
                     {
                         double totalOffset = PluginSettingsHelper.NormalizeOffsetSeconds(session.OffsetSeconds + runtimeOffset);
-                        var window = Math.Abs(session.OffsetSeconds) < 0.001
-                            ? baseWindow
-                            : engine.GetWindowAt(Math.Max(0, state.ProgressSeconds + totalOffset));
-                        session.UpdateWindow(window, totalOffset);
+                        double effectiveTime = Math.Max(0, state.ProgressSeconds + totalOffset);
+                        var (isPlain, plainCurrent, plainTotal, isAutoScroll, isUnverified) = session.ShowPlainLyrics
+                            ? engine.GetPlainLyricsState(effectiveTime, session.AutoScrollPlainLyrics)
+                            : (false, 0, 0, false, false);
+
+                        string? badgeSuffix = BuildBadgeSuffix(
+                            isPlain,
+                            plainCurrent,
+                            plainTotal,
+                            isAutoScroll,
+                            isUnverified,
+                            matchIdx,
+                            session.ShowPlainLyrics || !string.Equals(engine.ActiveStatusKey, "plain", StringComparison.Ordinal) ? matchCount : 0);
+                        var window = engine.GetWindowAt(effectiveTime, session.AutoScrollPlainLyrics, session.ShowPlainLyrics);
+                        session.UpdateWindow(window, isPlain ? null : totalOffset, badgeSuffix);
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -658,6 +870,77 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // Normal shutdown
+        }
+    }
+
+    private static bool AnySessionShowsPlain(List<LyricsTileSession> sessions)
+    {
+        foreach (var session in sessions)
+        {
+            if (!session.IsSample && session.ShowPlainLyrics)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static string? BuildBadgeSuffix(
+        bool isPlain,
+        int plainCurrent,
+        int plainTotal,
+        bool isAutoScroll,
+        bool isUnverified,
+        int matchIdx,
+        int matchCount)
+    {
+        if (isPlain)
+        {
+            string prefix = isUnverified ? "Plain?" : "Plain";
+            string tilde = isAutoScroll ? "~" : string.Empty;
+            string linePart = $"{prefix} {tilde}{plainCurrent}/{plainTotal}";
+            return matchCount > 1 ? $"{linePart} · {matchIdx + 1}/{matchCount}" : linePart;
+        }
+
+        return matchCount > 1 ? $"{matchIdx + 1}/{matchCount}" : null;
+    }
+
+    private void ApplySavedOffsetForTrack(YtmPlaybackState state)
+    {
+        string nextKey = TrackOffsetStore.BuildTrackKey(state.Title, state.Artist);
+        if (nextKey.Length == 0)
+            return;
+
+        bool changed = false;
+        double appliedOffset = 0.0;
+        lock (_offsetLock)
+        {
+            if (string.Equals(_currentOffsetTrackKey, nextKey, StringComparison.Ordinal))
+                return;
+
+            bool hadPreviousTrack = _currentOffsetTrackKey.Length > 0;
+            _currentOffsetTrackKey = nextKey;
+
+            if (_offsetStore.TryGetOffsetByKey(nextKey, out double savedOffset))
+            {
+                if (Math.Abs(_runtimeOffsetSeconds - savedOffset) >= 0.005)
+                {
+                    _runtimeOffsetSeconds = savedOffset;
+                    appliedOffset = savedOffset;
+                    changed = true;
+                }
+            }
+            else if (hadPreviousTrack && Math.Abs(_runtimeOffsetSeconds) >= 0.005)
+            {
+                _runtimeOffsetSeconds = 0.0;
+                appliedOffset = 0.0;
+                changed = true;
+            }
+        }
+
+        if (changed)
+        {
+            _logger.Information("Applied saved offset {Offset} for '{Title}'.", PluginSettingsHelper.FormatOffset(appliedOffset), state.Title);
+            EnqueueOffsetPublish();
         }
     }
 
@@ -682,20 +965,14 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         if (Volatile.Read(ref _disposed) != 0)
             return;
 
-        bool startWorker = false;
         lock (_publishStateLock)
         {
             _pendingPublishWindow = window;
             if (!_publishRunning)
             {
                 _publishRunning = true;
-                startWorker = true;
+                _publishTask = Task.Run(DrainPublishQueueAsync);
             }
-        }
-
-        if (startWorker)
-        {
-            _ = Task.Run(DrainPublishQueueAsync);
         }
     }
 
@@ -704,20 +981,14 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         if (Volatile.Read(ref _disposed) != 0)
             return;
 
-        bool startWorker = false;
         lock (_publishStateLock)
         {
             _pendingOffsetPublish = true;
             if (!_publishRunning)
             {
                 _publishRunning = true;
-                startWorker = true;
+                _publishTask = Task.Run(DrainPublishQueueAsync);
             }
-        }
-
-        if (startWorker)
-        {
-            _ = Task.Run(DrainPublishQueueAsync);
         }
     }
 
@@ -765,15 +1036,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             }
             else if (publishOffsetOnly)
             {
-                var context = _context;
-                if (context != null && Volatile.Read(ref _disposed) == 0 && !ct.IsCancellationRequested)
-                {
-                    await SetOutputVariableIfChangedAsync(
-                        context.Variables,
-                        "ytm_lyric_offset",
-                        FormatOffset(RuntimeOffsetSeconds),
-                        ct);
-                }
+                await PublishAuxiliaryVariablesAsync(ct);
             }
         }
     }
@@ -785,17 +1048,91 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             return;
 
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_current", window.Current, ct);
+        if (HasNewerPendingWindow())
+            return;
+
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_prev", window.Previous, ct);
+        if (HasNewerPendingWindow())
+            return;
+
         await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_next", window.Next, ct);
-        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_offset", FormatOffset(RuntimeOffsetSeconds), ct);
+        if (HasNewerPendingWindow())
+            return;
+
+        await PublishAuxiliaryVariablesAsync(ct);
     }
 
-    private static string FormatOffset(double seconds)
+    private async Task PublishAuxiliaryVariablesAsync(CancellationToken ct)
     {
-        double clamped = PluginSettingsHelper.NormalizeOffsetSeconds(seconds);
-        if (Math.Abs(clamped) < 0.005)
-            clamped = 0.0;
-        return $"{clamped:+0.00;-0.00;0.00}s";
+        var context = _context;
+        if (context == null || Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+            return;
+
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_offset", PluginSettingsHelper.FormatOffset(RuntimeOffsetSeconds), ct);
+        if (HasNewerPendingWindow())
+            return;
+
+        YtmDesktopClient? client;
+        LyricsEngine? engine;
+        bool hasTrackWindow;
+        lock (_loopLock)
+        {
+            client = _ytmClient;
+            engine = _lyricsEngine;
+            hasTrackWindow = _hasTrackWindow;
+        }
+
+        var state = client?.GetCurrentState();
+        string matchLabel = string.Empty;
+        string statusKey = state == null ? "disconnected" : "idle";
+
+        if (engine != null && state != null && !string.IsNullOrWhiteSpace(state.Title))
+        {
+            List<LyricsTileSession> activeSessions;
+            lock (_sessionsLock)
+            {
+                activeSessions = [.. _activeTileSessions];
+            }
+
+            bool anyShowsPlain = AnySessionShowsPlain(activeSessions);
+            string rawStatus = engine.ActiveStatusKey;
+            bool plainSuppressed = string.Equals(rawStatus, "plain", StringComparison.Ordinal) && !anyShowsPlain;
+
+            if (!plainSuppressed)
+            {
+                var (idx, count, _) = engine.GetActiveMatchInfo();
+                if (count > 0)
+                    matchLabel = $"{idx + 1}/{count}";
+            }
+
+            statusKey = !hasTrackWindow ? "loading" : plainSuppressed ? "not_found" : rawStatus;
+        }
+
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyric_match", matchLabel, ct);
+        if (HasNewerPendingWindow())
+            return;
+
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_track_title", state?.Title ?? string.Empty, ct);
+        if (HasNewerPendingWindow())
+            return;
+
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_track_artist", state?.Artist ?? string.Empty, ct);
+        if (HasNewerPendingWindow())
+            return;
+
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_is_playing", state?.IsPlaying == true ? "true" : "false", ct);
+        if (HasNewerPendingWindow())
+            return;
+
+        await SetOutputVariableIfChangedAsync(context.Variables, "ytm_lyrics_status", statusKey, ct);
+    }
+
+    private bool HasNewerPendingWindow()
+    {
+        lock (_publishStateLock)
+        {
+            return _pendingPublishWindow != null;
+        }
     }
 
     private async Task SetOutputVariableIfChangedAsync(IVariableApi variables, string name, string value, CancellationToken ct)
@@ -870,14 +1207,16 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         }
     }
 
-    private sealed class TrackLoadCoordinator(
+    internal sealed class TrackLoadCoordinator(
         int debounceMs,
         Action onShowLoading,
         Action onTrackReady,
-        Action<Exception> onUnexpectedError) : IDisposable
+        Action<Exception> onUnexpectedError,
+        long unexpectedErrorCooldownMs = TrackLoadCoordinator.DefaultUnexpectedErrorCooldownMs) : IDisposable
     {
-        private const long UnexpectedErrorCooldownMs = 15_000;
+        private const long DefaultUnexpectedErrorCooldownMs = 15_000;
 
+        private readonly long _unexpectedErrorCooldownMs = Math.Max(0, unexpectedErrorCooldownMs);
         private readonly object _lock = new();
         private readonly SemaphoreSlim _engineLoadLock = new(1, 1);
 
@@ -890,6 +1229,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
         private bool _hadDuration;
         private long _generation;
         private long _loadedGeneration = -1;
+        private long _failedGeneration = -1;
         private bool _isLoading;
         private bool _lastAttemptWasRateLimited;
         private long _nextFallbackRetryTick;
@@ -945,6 +1285,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                     _generation++;
                     generation = _generation;
                     _loadedGeneration = -1;
+                    _failedGeneration = -1;
                     _isLoading = true;
                     _lastAttemptWasRateLimited = false;
                     _nextFallbackRetryTick = 0;
@@ -960,20 +1301,24 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                     effectiveDuration = duration ?? _activeDuration;
 
                     bool ready = _loadedGeneration == _generation;
+                    bool failedAttempt = _failedGeneration == _generation;
                     bool cooldownCleared = _lastAttemptWasRateLimited && !isRateLimited;
                     bool errorRetryDue = Environment.TickCount64 >= _nextFallbackRetryTick;
 
-                    bool shouldRetry = !_isLoading && ready && !isCached && !metadataRegressed && errorRetryDue &&
-                                       (metadataEnriched || cooldownCleared || (!_lastAttemptWasRateLimited && !isRateLimited));
+                    bool shouldRetry = !_isLoading && errorRetryDue &&
+                                       ((failedAttempt && !isRateLimited) ||
+                                        (ready && !isCached && !metadataRegressed &&
+                                         (metadataEnriched || cooldownCleared || (!_lastAttemptWasRateLimited && !isRateLimited))));
 
                     if (shouldRetry)
                     {
                         shouldStartLoad = true;
-                        skipDebounce = isCached || isRateLimited || metadataEnriched;
+                        skipDebounce = isCached || isRateLimited || metadataEnriched || failedAttempt;
                         oldCts = _activeCts;
                         _activeCts = newCts = CancellationTokenSource.CreateLinkedTokenSource(shutdownCt);
                         _generation++;
                         generation = _generation;
+                        _failedGeneration = -1;
                         _isLoading = true;
                         _lastAttemptWasRateLimited = false;
                         _nextFallbackRetryTick = 0;
@@ -1079,6 +1424,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                 _hadDuration = false;
                 _generation++;
                 _loadedGeneration = -1;
+                _failedGeneration = -1;
                 _isLoading = false;
                 _lastAttemptWasRateLimited = false;
                 _nextFallbackRetryTick = 0;
@@ -1124,6 +1470,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                 _hadDuration = false;
                 _generation++;
                 _loadedGeneration = -1;
+                _failedGeneration = -1;
                 _isLoading = false;
                 _lastAttemptWasRateLimited = false;
                 _nextFallbackRetryTick = 0;
@@ -1181,6 +1528,7 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
                     if (_generation == generation)
                     {
                         _loadedGeneration = generation;
+                        _failedGeneration = -1;
                         _isLoading = false;
                         _lastAttemptWasRateLimited = rateLimitedAfter;
                         becameReady = true;
@@ -1193,15 +1541,17 @@ public sealed class PluginIntegration : IPluginIntegration, IWidgetTypeProvider,
             }
             catch (Exception ex)
             {
-                onUnexpectedError(ex);
                 lock (_lock)
                 {
                     if (_generation == generation)
                     {
+                        _failedGeneration = generation;
                         _isLoading = false;
-                        _nextFallbackRetryTick = Environment.TickCount64 + UnexpectedErrorCooldownMs;
+                        _nextFallbackRetryTick = Environment.TickCount64 + _unexpectedErrorCooldownMs;
                     }
                 }
+
+                onUnexpectedError(ex);
             }
             finally
             {

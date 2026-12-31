@@ -10,16 +10,14 @@ public sealed class OffsetActionDefinition : IActionDefinition
 {
     private readonly IActionExecutor _executor;
 
-    public OffsetActionDefinition(string id, string name, string description, Action execute)
+    public OffsetActionDefinition(string id, LocalizedText name, LocalizedText description, Action execute)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        ArgumentNullException.ThrowIfNull(description);
         ArgumentNullException.ThrowIfNull(execute);
 
         Id = id;
-        Name = LocalizedText.FromLiteral(name);
-        Description = LocalizedText.FromLiteral(description);
+        Name = name;
+        Description = description;
         _executor = new CallbackActionExecutor(execute);
     }
 
